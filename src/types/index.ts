@@ -122,12 +122,15 @@ export interface PresenceLog {
   };
 }
 
+export type VoucherCategory = "FOOD" | "DRINK" | "OTHER";
+
 export interface Voucher {
   id: number;
   code: string;
   name: string;
   description?: string | null;
   type: VoucherType;
+  category?: VoucherCategory | null;
   value?: number | string | null;
   minSpend?: number | string | null;
   maxRedemptions?: number | null;
@@ -240,6 +243,79 @@ export interface RegisterCustomerInput {
   phone: string;
   email?: string;
   status?: CustomerStatus;
+}
+
+export type InsightSegment =
+  | "ALL"
+  | "VISITED_TODAY"
+  | "DAILY_REGULAR"
+  | "FREQUENT_WEEKLY"
+  | "OCCASIONAL_WEEKLY"
+  | "INACTIVE_7_DAYS";
+
+export type InsightCategory =
+  | "ALL"
+  | "FOOD"
+  | "DRINK"
+  | "OTHER"
+  | "UNKNOWN";
+
+export interface CustomerInsightSummary {
+  totalCustomers: number;
+  visitorsToday: number;
+  totalVisitsInRange: number;
+  uniqueVisitorsInRange: number;
+  dailyRegulars: number;
+  frequentWeekly: number;
+  occasionalWeekly: number;
+  inactive7Days: number;
+  dateRange: {
+    from: string;
+    to: string;
+    timezone: string;
+  };
+}
+
+export interface HourlyActivityItem {
+  hour: number;
+  hourLabel: string;
+  checkInCount: number;
+  uniqueCustomers: number;
+}
+
+export interface CustomerInsightRow {
+  id: number;
+  name: string;
+  phone: string;
+  email?: string | null;
+  status: string;
+  profileImageUrl?: string | null;
+  visitedToday: boolean;
+  visitDaysLast7Days: number;
+  visitsInRange: number;
+  segment: "DAILY_REGULAR" | "FREQUENT_WEEKLY" | "OCCASIONAL_WEEKLY" | "INACTIVE_7_DAYS";
+  lastVisitAt?: string | null;
+  mostRedeemedCategory: "FOOD" | "DRINK" | "OTHER" | "UNKNOWN";
+  topCategoryRedemptionCount: number;
+  totalRedemptions: number;
+  categoryBreakdown: {
+    FOOD: number;
+    DRINK: number;
+    OTHER: number;
+  };
+}
+
+export interface CustomerInsightsResponse {
+  summary: CustomerInsightSummary;
+  hourlyActivity: HourlyActivityItem[];
+  customers: CustomerInsightRow[];
+  pagination: {
+    total: number;
+    page: number;
+    limit: number;
+    totalPages: number;
+    hasMore: boolean;
+  };
 }
 
 

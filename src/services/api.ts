@@ -1,8 +1,17 @@
 import axios from "axios";
-import type { CafeConfig, Customer, RedeemVoucherResponse, RegisterCustomerInput, VerifyQrResponse } from "../types";
+import type { CafeConfig, Customer, CustomerInsightsResponse, RedeemVoucherResponse, RegisterCustomerInput, VerifyQrResponse } from "../types";
 
 export const TOKEN_KEY = "cafe_admin_token";
 export const LEGACY_TOKEN_KEY = "cafe_presence_admin_token";
+
+// Safely remove any deprecated global shared localStorage tokens to prevent cross-tab leaks
+try {
+  localStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem(LEGACY_TOKEN_KEY);
+  localStorage.removeItem("cafe_admin_user");
+} catch {
+  // ignore storage errors
+}
 
 const api = axios.create({
   baseURL: import.meta.env.VITE_API_BASE_URL || "/api",
@@ -14,7 +23,7 @@ const api = axios.create({
 
 api.interceptors.request.use(
   (config) => {
-    const token = localStorage.getItem(TOKEN_KEY) || localStorage.getItem(LEGACY_TOKEN_KEY);
+    const token = sessionStorage.getItem(TOKEN_KEY) || sessionStorage.getItem(LEGACY_TOKEN_KEY);
 
     if (token) {
       config.headers.Authorization = `Bearer ${token}`;
@@ -29,8 +38,9 @@ api.interceptors.response.use(
   (response) => response,
   (error) => {
     if (error.response?.status === 401) {
-      localStorage.removeItem(TOKEN_KEY);
-      localStorage.removeItem(LEGACY_TOKEN_KEY);
+      sessionStorage.removeItem(TOKEN_KEY);
+      sessionStorage.removeItem(LEGACY_TOKEN_KEY);
+      sessionStorage.removeItem("cafe_admin_user");
 
       if (window.location.pathname !== "/login") {
         window.location.href = "/login";
@@ -138,6 +148,33 @@ export const customerAPI = {
       }
       throw err;
     }
+  }
+};
+
+export const analyticsAPI = {
+  async getCustomerInsights(params: {
+    from?: string;
+    to?: string;
+    search?: string;
+    segment?: string;
+    category?: string;
+    page?: number;
+    limit?: number;
+    signal?: AbortSignal;
+  }): Promise<CustomerInsightsResponse> {
+    const query = new URLSearchParams();
+    if (params.from) query.set("from", params.from);
+    if (params.to) query.set("to", params.to);
+    if (params.search?.trim()) query.set("search", params.search.trim());
+    if (params.segment && params.segment !== "ALL") query.set("segment", params.segment);
+    if (params.category && params.category !== "ALL") query.set("category", params.category);
+    if (params.page) query.set("page", String(params.page));
+    if (params.limit) query.set("limit", String(params.limit));
+
+    const qs = query.toString();
+    const endpoint = `/analytics/customer-insights${qs ? `?${qs}` : ""}`;
+    const response = await api.get(endpoint, { signal: params.signal });
+    return unwrapData<CustomerInsightsResponse>(response);
   }
 };
 

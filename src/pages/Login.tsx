@@ -8,8 +8,8 @@ import type { Employee } from "../types";
 import ErrorBanner from "../components/ErrorBanner";
 
 export default function Login() {
-  const [email, setEmail] = useState("admin@cafe.com");
-  const [password, setPassword] = useState("Admin@123");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -35,7 +35,6 @@ export default function Login() {
 
       const employee = payload.employee as Employee;
 
-      localStorage.setItem(TOKEN_KEY, payload.token);
       setAuth(payload.token, employee);
 
       navigate("/dashboard", { replace: true });
@@ -65,7 +64,7 @@ export default function Login() {
           </p>
         </div>
 
-        <form onSubmit={submit} className="space-y-4">
+        <form onSubmit={submit} className="space-y-4" autoComplete="off">
           <label className="block">
             <span className="mb-1.5 block text-xs font-semibold uppercase tracking-wider text-text-secondary">
               Email
@@ -83,7 +82,8 @@ export default function Login() {
                 value={email}
                 onChange={(event) => setEmail(event.target.value)}
                 required
-                autoComplete="username"
+                autoComplete="off"
+                placeholder="name@cafe.com"
               />
             </div>
           </label>
@@ -105,7 +105,8 @@ export default function Login() {
                 value={password}
                 onChange={(event) => setPassword(event.target.value)}
                 required
-                autoComplete="current-password"
+                autoComplete="new-password"
+                placeholder="••••••••"
               />
             </div>
           </label>

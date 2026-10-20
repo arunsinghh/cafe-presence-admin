@@ -10,7 +10,7 @@ import {
 } from "lucide-react";
 
 import api, { apiMessage, unwrapData } from "../services/api";
-import type { Customer, Voucher, VoucherStatus, VoucherType } from "../types";
+import type { Customer, Voucher, VoucherCategory, VoucherStatus, VoucherType } from "../types";
 
 import Drawer from "../components/Drawer";
 import Modal from "../components/Modal";
@@ -20,6 +20,7 @@ import FormField from "../components/FormField";
 import SearchInput from "../components/SearchInput";
 import ErrorBanner from "../components/ErrorBanner";
 import ImageUploadField from "../components/ImageUploadField";
+import CustomerInsights from "../components/CustomerInsights";
 import { formatDate, money, resolveImageUrl } from "../lib/format";
 
 interface VoucherForm {
@@ -27,6 +28,7 @@ interface VoucherForm {
   name: string;
   description: string;
   type: VoucherType;
+  category: VoucherCategory;
   value: string;
   maxRedemptions: string;
   expiresAt: string;
@@ -37,6 +39,7 @@ const initialForm: VoucherForm = {
   name: "",
   description: "",
   type: "PERCENTAGE",
+  category: "OTHER",
   value: "",
   maxRedemptions: "",
   expiresAt: ""
@@ -46,6 +49,7 @@ interface EditVoucherForm {
   name: string;
   description: string;
   type: VoucherType;
+  category: VoucherCategory;
   value: string;
   maxRedemptions: string;
   expiresAt: string;
@@ -56,6 +60,7 @@ const initialEditForm: EditVoucherForm = {
   name: "",
   description: "",
   type: "PERCENTAGE",
+  category: "OTHER",
   value: "",
   maxRedemptions: "",
   expiresAt: "",
@@ -63,6 +68,7 @@ const initialEditForm: EditVoucherForm = {
 };
 
 export default function Vouchers() {
+  const [activeTab, setActiveTab] = useState<"vouchers" | "insights">("vouchers");
   const [vouchers, setVouchers] = useState<Voucher[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [loading, setLoading] = useState(true);
@@ -147,6 +153,7 @@ export default function Vouchers() {
         name: form.name.trim(),
         description: form.description?.trim() || undefined,
         type: form.type,
+        category: form.category || "OTHER",
         value: form.value ? Number(form.value) : undefined,
         maxRedemptions: form.maxRedemptions ? Number(form.maxRedemptions) : undefined,
         expiresAt: form.expiresAt || undefined,
@@ -172,6 +179,7 @@ export default function Vouchers() {
       name: voucher.name,
       description: voucher.description || "",
       type: voucher.type,
+      category: voucher.category || "OTHER",
       value: voucher.value != null ? String(voucher.value) : "",
       maxRedemptions: voucher.maxRedemptions != null ? String(voucher.maxRedemptions) : "",
       expiresAt: voucher.expiresAt ? voucher.expiresAt.slice(0, 16) : "",
@@ -208,6 +216,7 @@ export default function Vouchers() {
         name: editForm.name.trim(),
         description: editForm.description?.trim() || undefined,
         type: editForm.type,
+        category: editForm.category || "OTHER",
         value: editForm.value ? Number(editForm.value) : (editForm.type === "FREE_ITEM" ? null : undefined),
         maxRedemptions: editForm.maxRedemptions ? Number(editForm.maxRedemptions) : null,
         expiresAt: editForm.expiresAt || null,
@@ -334,29 +343,60 @@ export default function Vouchers() {
           </p>
         </div>
 
-        <div className="flex gap-2">
-          <button
-            type="button"
-            onClick={() => void load()}
-            className="ghost-button"
-          >
-            <RefreshCw size={16} />
-            Refresh
-          </button>
+        {activeTab === "vouchers" && (
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={() => void load()}
+              className="ghost-button"
+            >
+              <RefreshCw size={16} />
+              Refresh
+            </button>
 
-          <button
-            type="button"
-            onClick={() => {
-              setForm(initialForm);
-              setCreateImageFile(null);
-              setDrawer(true);
-            }}
-            className="gold-button"
-          >
-            <Plus size={16} />
-            Create Voucher
-          </button>
-        </div>
+            <button
+              type="button"
+              onClick={() => {
+                setForm(initialForm);
+                setCreateImageFile(null);
+                setDrawer(true);
+              }}
+              className="gold-button"
+            >
+              <Plus size={16} />
+              Create Voucher
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Navigation Tabs: All Vouchers vs Customer Insights */}
+      <div className="flex border-b border-border gap-6">
+        <button
+          type="button"
+          onClick={() => setActiveTab("vouchers")}
+          className={`pb-3 text-sm font-semibold transition border-b-2 flex items-center gap-2 ${
+            activeTab === "vouchers"
+              ? "border-accent-gold text-accent-gold"
+              : "border-transparent text-text-secondary hover:text-text-primary"
+          }`}
+        >
+          <Ticket size={16} />
+          All Vouchers
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab("insights")}
+          className={`pb-3 text-sm font-semibold transition border-b-2 flex items-center gap-2 ${
+            activeTab === "insights"
+              ? "border-accent-gold text-accent-gold"
+              : "border-transparent text-text-secondary hover:text-text-primary"
+          }`}
+        >
+          <Users size={16} />
+          Customer Insights
+        </button>
       </div>
 
       <ErrorBanner message={error} />
@@ -368,35 +408,46 @@ export default function Vouchers() {
         </div>
       )}
 
-      {/* Vouchers Grid */}
-      <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-        {vouchers.map((voucher) => (
-          <div key={voucher.id} className="premium-card p-5 space-y-4 flex flex-col justify-between">
-            <div className="space-y-3">
-              {voucher.imageUrl && (
-                <div className="relative h-32 w-full overflow-hidden rounded-input border border-border bg-surface">
-                  <img
-                    src={resolveImageUrl(voucher.imageUrl)}
-                    alt={voucher.name}
-                    className="h-full w-full object-cover"
-                    loading="lazy"
-                  />
-                </div>
-              )}
+      {activeTab === "insights" ? (
+        <CustomerInsights />
+      ) : (
+        <>
+          {/* Vouchers Grid */}
+          <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+            {vouchers.map((voucher) => (
+              <div key={voucher.id} className="premium-card p-5 space-y-4 flex flex-col justify-between">
+                <div className="space-y-3">
+                  {voucher.imageUrl && (
+                    <div className="relative h-32 w-full overflow-hidden rounded-input border border-border bg-surface">
+                      <img
+                        src={resolveImageUrl(voucher.imageUrl)}
+                        alt={voucher.name}
+                        className="h-full w-full object-cover"
+                        loading="lazy"
+                      />
+                    </div>
+                  )}
 
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <span className="font-mono text-xs font-semibold text-accent-gold">
-                    {voucher.code}
-                  </span>
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono text-xs font-semibold text-accent-gold">
+                          {voucher.code}
+                        </span>
+                        {voucher.category && (
+                          <span className="text-[9px] font-mono px-1.5 py-0.5 rounded border border-border bg-background text-text-secondary uppercase">
+                            {voucher.category}
+                          </span>
+                        )}
+                      </div>
 
-                  <h3 className="font-display text-lg font-semibold mt-0.5">
-                    {voucher.name}
-                  </h3>
-                </div>
+                      <h3 className="font-display text-lg font-semibold mt-0.5">
+                        {voucher.name}
+                      </h3>
+                    </div>
 
-                <StatusBadge value={voucher.status} />
-              </div>
+                    <StatusBadge value={voucher.status} />
+                  </div>
 
               <p className="text-xs text-text-secondary min-h-8">
                 {voucher.description || "No description provided."}
@@ -533,6 +584,8 @@ export default function Vouchers() {
           </table>
         </div>
       </div>
+    </>
+  )}
 
       {/* Create Voucher Drawer */}
       <Drawer
@@ -601,21 +654,39 @@ export default function Vouchers() {
               </select>
             </FormField>
 
-            <FormField label="Value / Amount">
-              <input
-                type="number"
-                disabled={busy || form.type === "FREE_ITEM"}
-                step="0.1"
-                min="0"
-                placeholder={form.type === "PERCENTAGE" ? "e.g. 20" : "e.g. 100"}
-                value={form.value}
+            <FormField label="Category" required>
+              <select
+                className="premium-input"
+                disabled={busy}
+                value={form.category}
                 onChange={(e) =>
-                  setForm((prev) => ({ ...prev, value: e.target.value }))
+                  setForm((prev) => ({
+                    ...prev,
+                    category: e.target.value as VoucherCategory
+                  }))
                 }
-                className="premium-input font-mono"
-              />
+              >
+                <option value="FOOD">Food</option>
+                <option value="DRINK">Drink</option>
+                <option value="OTHER">Other</option>
+              </select>
             </FormField>
           </div>
+
+          <FormField label="Value / Amount">
+            <input
+              type="number"
+              disabled={busy || form.type === "FREE_ITEM"}
+              step="0.1"
+              min="0"
+              placeholder={form.type === "PERCENTAGE" ? "e.g. 20" : "e.g. 100"}
+              value={form.value}
+              onChange={(e) =>
+                setForm((prev) => ({ ...prev, value: e.target.value }))
+              }
+              className="premium-input font-mono"
+            />
+          </FormField>
 
           <div className="grid grid-cols-2 gap-3">
             <FormField label="Max Redemptions">
@@ -737,21 +808,39 @@ export default function Vouchers() {
               </select>
             </FormField>
 
-            <FormField label="Value / Amount">
-              <input
-                type="number"
-                disabled={busy || editForm.type === "FREE_ITEM"}
-                step="0.1"
-                min="0"
-                placeholder={editForm.type === "PERCENTAGE" ? "e.g. 20" : "e.g. 100"}
-                value={editForm.value}
+            <FormField label="Category" required>
+              <select
+                className="premium-input"
+                disabled={busy}
+                value={editForm.category}
                 onChange={(e) =>
-                  setEditForm((prev) => ({ ...prev, value: e.target.value }))
+                  setEditForm((prev) => ({
+                    ...prev,
+                    category: e.target.value as VoucherCategory
+                  }))
                 }
-                className="premium-input font-mono"
-              />
+              >
+                <option value="FOOD">Food</option>
+                <option value="DRINK">Drink</option>
+                <option value="OTHER">Other</option>
+              </select>
             </FormField>
           </div>
+
+          <FormField label="Value / Amount">
+            <input
+              type="number"
+              disabled={busy || editForm.type === "FREE_ITEM"}
+              step="0.1"
+              min="0"
+              placeholder={editForm.type === "PERCENTAGE" ? "e.g. 20" : "e.g. 100"}
+              value={editForm.value}
+              onChange={(e) =>
+                setEditForm((prev) => ({ ...prev, value: e.target.value }))
+              }
+              className="premium-input font-mono"
+            />
+          </FormField>
 
           <div className="grid grid-cols-2 gap-3">
             <FormField label="Max Redemptions">
