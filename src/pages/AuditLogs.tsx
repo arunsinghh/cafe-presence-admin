@@ -1,5 +1,5 @@
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
-import { ChevronDown, ChevronRight, RefreshCw, Terminal } from "lucide-react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ChevronDown, ChevronLeft, ChevronRight, RefreshCw, Terminal } from "lucide-react";
 
 import api, { apiMessage, unwrapData } from "../services/api";
 import type { AuditLog } from "../types";
@@ -8,33 +8,74 @@ import SearchInput from "../components/SearchInput";
 import ErrorBanner from "../components/ErrorBanner";
 import { formatDate, prettyAction } from "../lib/format";
 
+const AUDIT_PAGE_SIZE = 25;
+
 export default function AuditLogs() {
   const [logs, setLogs] = useState<AuditLog[]>([]);
+  const [totalLogs, setTotalLogs] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [page, setPage] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [action, setAction] = useState("ALL");
   const [employee, setEmployee] = useState("");
   const [expanded, setExpanded] = useState<number | null>(null);
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const abortRef = useRef<AbortController | null>(null);
+  const isInitialRef = useRef(true);
+
+  const load = useCallback(async (targetPage = page, targetAction = action) => {
+    if (abortRef.current) {
+      abortRef.current.abort();
+    }
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    if (isInitialRef.current) {
+      setLoading(true);
+    }
     setError("");
 
     try {
-      const response = await api.get("/employees/audit-logs?limit=100");
-      const resData = unwrapData<{ logs?: AuditLog[] } | AuditLog[]>(response);
+      const params = new URLSearchParams();
+      params.set("limit", String(AUDIT_PAGE_SIZE));
+      params.set("offset", String(targetPage * AUDIT_PAGE_SIZE));
+      if (targetAction !== "ALL") {
+        params.set("action", targetAction);
+      }
+
+      const response = await api.get(`/employees/audit-logs?${params.toString()}`, {
+        signal: controller.signal
+      });
+      if (controller.signal.aborted) return;
+
+      const rawData = response.data as { pagination?: { total?: number; hasMore?: boolean } };
+      const resData = unwrapData<{ logs?: AuditLog[]; pagination?: { total?: number; hasMore?: boolean } } | AuditLog[]>(response);
       const auditList = Array.isArray(resData) ? resData : (resData?.logs ?? []);
+      const paginationInfo = !Array.isArray(resData) && resData?.pagination ? resData.pagination : rawData?.pagination;
+
       setLogs(auditList);
-    } catch (requestError) {
+      setTotalLogs(paginationInfo?.total ?? auditList.length);
+      setHasMore(Boolean(paginationInfo?.hasMore));
+    } catch (requestError: any) {
+      if (requestError?.name === "CanceledError" || requestError?.code === "ERR_CANCELED") {
+        return;
+      }
       setError(apiMessage(requestError, "Unable to load audit logs."));
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) {
+        isInitialRef.current = false;
+        setLoading(false);
+      }
     }
-  }, []);
+  }, [page, action]);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    void load(page, action);
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, [page, action]);
 
   const actions = useMemo(
     () => Array.from(new Set(logs.map((log) => log.action))).sort(),
@@ -42,12 +83,13 @@ export default function AuditLogs() {
   );
 
   const filtered = useMemo(() => {
+    const q = employee.trim().toLowerCase();
     return logs.filter((log) => {
       const actionMatches = action === "ALL" || log.action === action;
       const employeeMatches =
-        !employee ||
-        String(log.employeeId) === employee ||
-        log.employee?.name?.toLowerCase().includes(employee.toLowerCase());
+        !q ||
+        String(log.employeeId) === q ||
+        log.employee?.name?.toLowerCase().includes(q);
 
       return actionMatches && employeeMatches;
     });
@@ -85,7 +127,7 @@ export default function AuditLogs() {
           </p>
         </div>
 
-        <button type="button" onClick={() => void load()} className="ghost-button">
+        <button type="button" onClick={() => void load(page, action)} className="ghost-button">
           <RefreshCw size={16} />
           Refresh
         </button>
@@ -104,7 +146,10 @@ export default function AuditLogs() {
           <select
             className="premium-input font-mono"
             value={action}
-            onChange={(event) => setAction(event.target.value)}
+            onChange={(event) => {
+              setAction(event.target.value);
+              setPage(0);
+            }}
           >
             <option value="ALL">ALL ACTIONS</option>
             {actions.map((value) => (
@@ -188,6 +233,36 @@ export default function AuditLogs() {
             </div>
           )}
         </div>
+
+        {(page > 0 || hasMore) && (
+          <div className="flex items-center justify-between border-t border-border bg-background/40 px-4 py-3 text-xs">
+            <span className="font-mono text-text-secondary">
+              {totalLogs > 0
+                ? `${page * AUDIT_PAGE_SIZE + 1}–${Math.min((page + 1) * AUDIT_PAGE_SIZE, totalLogs)} of ${totalLogs}`
+                : "0 records"}
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={page === 0}
+                onClick={() => setPage((p) => Math.max(0, p - 1))}
+                className="ghost-button py-1 px-2.5 text-xs disabled:opacity-30"
+              >
+                <ChevronLeft size={14} />
+                Previous
+              </button>
+              <button
+                type="button"
+                disabled={!hasMore}
+                onClick={() => setPage((p) => p + 1)}
+                className="ghost-button py-1 px-2.5 text-xs disabled:opacity-30"
+              >
+                Next
+                <ChevronRight size={14} />
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

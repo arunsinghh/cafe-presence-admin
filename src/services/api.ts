@@ -1,16 +1,58 @@
 import axios from "axios";
-import type { CafeConfig, Customer, CustomerInsightsResponse, RedeemVoucherResponse, RegisterCustomerInput, VerifyQrResponse } from "../types";
+import { isTokenValid } from "../lib/jwt";
+import type {
+  CafeConfig,
+  Customer,
+  CustomerInsightsResponse,
+  CustomerNotificationResponse,
+  Employee,
+  RedeemVoucherResponse,
+  RegisterCustomerInput,
+  SendNotificationInput,
+  VerifyQrResponse,
+  VoucherDetails
+} from "../types";
 
 export const TOKEN_KEY = "cafe_admin_token";
 export const LEGACY_TOKEN_KEY = "cafe_presence_admin_token";
+const LEGACY_USER_KEY = "cafe_admin_user";
 
-// Safely remove any deprecated global shared localStorage tokens to prevent cross-tab leaks
+export function clearStoredSession(): void {
+  try {
+    sessionStorage.removeItem(TOKEN_KEY);
+    sessionStorage.removeItem(LEGACY_TOKEN_KEY);
+    sessionStorage.removeItem(LEGACY_USER_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getStoredToken(): string | null {
+  try {
+    return sessionStorage.getItem(TOKEN_KEY) || sessionStorage.getItem(LEGACY_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+let sessionInvalidatedHandler: (() => void) | null = null;
+export function registerSessionInvalidatedHandler(handler: () => void): void {
+  sessionInvalidatedHandler = handler;
+}
+
+// Safely remove deprecated global shared localStorage tokens and any editable user snapshot
 try {
   localStorage.removeItem(TOKEN_KEY);
   localStorage.removeItem(LEGACY_TOKEN_KEY);
-  localStorage.removeItem("cafe_admin_user");
+  localStorage.removeItem(LEGACY_USER_KEY);
+  sessionStorage.removeItem(LEGACY_USER_KEY);
 } catch {
   // ignore storage errors
+}
+
+const initialToken = getStoredToken();
+if (initialToken && !isTokenValid(initialToken)) {
+  clearStoredSession();
 }
 
 const api = axios.create({
@@ -23,9 +65,17 @@ const api = axios.create({
 
 api.interceptors.request.use(
   (config) => {
-    const token = sessionStorage.getItem(TOKEN_KEY) || sessionStorage.getItem(LEGACY_TOKEN_KEY);
+    const token = getStoredToken();
 
     if (token) {
+      if (!isTokenValid(token)) {
+        clearStoredSession();
+        sessionInvalidatedHandler?.();
+        if (window.location.pathname !== "/login") {
+          window.location.href = "/login";
+        }
+        return Promise.reject(new axios.CanceledError("Session token expired"));
+      }
       config.headers.Authorization = `Bearer ${token}`;
     }
 
@@ -37,10 +87,13 @@ api.interceptors.request.use(
 api.interceptors.response.use(
   (response) => response,
   (error) => {
-    if (error.response?.status === 401) {
-      sessionStorage.removeItem(TOKEN_KEY);
-      sessionStorage.removeItem(LEGACY_TOKEN_KEY);
-      sessionStorage.removeItem("cafe_admin_user");
+    const status = error.response?.status;
+    const message = String(error.response?.data?.message || "").toLowerCase();
+    const isInactiveAccount = status === 403 && message.includes("inactive");
+
+    if (status === 401 || isInactiveAccount) {
+      clearStoredSession();
+      sessionInvalidatedHandler?.();
 
       if (window.location.pathname !== "/login") {
         window.location.href = "/login";
@@ -82,7 +135,35 @@ export const apiMessage = (
 
 export default api;
 
+let publicConfigCache: { data: CafeConfig | null; fetchedAt: number } | null = null;
+let publicConfigPromise: Promise<CafeConfig | null> | null = null;
+
+export const invalidatePublicCafeConfigCache = () => {
+  publicConfigCache = null;
+  publicConfigPromise = null;
+};
+
 export const cafeConfigAPI = {
+  async getPublicConfig(force = false): Promise<CafeConfig | null> {
+    if (!force && publicConfigCache && Date.now() - publicConfigCache.fetchedAt < 60000) {
+      return publicConfigCache.data;
+    }
+    if (!force && publicConfigPromise) {
+      return publicConfigPromise;
+    }
+    publicConfigPromise = api
+      .get("/cafe-config/public")
+      .then((response) => {
+        const data = unwrapData<CafeConfig | null>(response) || null;
+        publicConfigCache = { data, fetchedAt: Date.now() };
+        return data;
+      })
+      .finally(() => {
+        publicConfigPromise = null;
+      });
+    return publicConfigPromise;
+  },
+
   async getConfig(): Promise<CafeConfig | null> {
     const response = await api.get("/cafe-config");
     return unwrapData<CafeConfig | null>(response) || null;
@@ -92,13 +173,16 @@ export const cafeConfigAPI = {
     config: Omit<CafeConfig, "id" | "createdAt" | "updatedAt">
   ): Promise<CafeConfig> {
     const response = await api.put("/cafe-config", config);
-    return unwrapData<CafeConfig>(response);
+    const updated = unwrapData<CafeConfig>(response);
+    invalidatePublicCafeConfigCache();
+    return updated;
   }
 };
 
 export const voucherRedemptionAPI = {
   async verifyQr(token: string): Promise<VerifyQrResponse> {
     const response = await api.post("/redemption/scan", { token });
+    const rawResponse = response.data as { message?: string; data?: Record<string, unknown> } | undefined;
     const data = unwrapData<{
       valid?: boolean;
       scanned?: boolean;
@@ -106,18 +190,28 @@ export const voucherRedemptionAPI = {
       sessionToken?: string;
       qrToken?: string;
       status?: string;
-      otpExpiresAt?: string;
+      otpExpiresAt?: string | null;
+      otpDeliveryStatus?: string | null;
+      otpDeliveryChannel?: string | null;
+      maskedPhone?: string | null;
+      whatsappOtpEnabled?: boolean;
       voucher?: VerifyQrResponse["voucher"];
       customer?: VerifyQrResponse["customer"];
       customerVoucher?: VerifyQrResponse["customerVoucher"];
     }>(response);
     return {
-      valid: true,
+      valid: data.valid ?? true,
       sessionId: data.sessionId,
       sessionToken: data.sessionToken || data.qrToken,
+      otpExpiresAt: data.otpExpiresAt,
+      otpDeliveryStatus: data.otpDeliveryStatus ?? null,
+      otpDeliveryChannel: data.otpDeliveryChannel ?? null,
+      maskedPhone: data.maskedPhone ?? data.customer?.maskedPhone ?? null,
+      whatsappOtpEnabled: data.whatsappOtpEnabled,
       voucher: data.voucher,
       customer: data.customer,
-      customerVoucher: data.customerVoucher
+      customerVoucher: data.customerVoucher,
+      message: rawResponse?.message
     };
   },
 
@@ -175,6 +269,34 @@ export const analyticsAPI = {
     const endpoint = `/analytics/customer-insights${qs ? `?${qs}` : ""}`;
     const response = await api.get(endpoint, { signal: params.signal });
     return unwrapData<CustomerInsightsResponse>(response);
+  }
+};
+
+export const notificationAPI = {
+  async sendToCustomer(
+    customerId: number,
+    payload: SendNotificationInput
+  ): Promise<CustomerNotificationResponse> {
+    const response = await api.post(`/notifications/customers/${customerId}`, {
+      title: payload.title.trim(),
+      message: payload.message.trim(),
+      type: payload.type || "GENERAL"
+    });
+    return unwrapData<CustomerNotificationResponse>(response);
+  }
+};
+
+export const authAPI = {
+  async getMe(signal?: AbortSignal): Promise<Employee> {
+    const response = await api.get("/auth/me", { signal });
+    return unwrapData<Employee>(response);
+  }
+};
+
+export const voucherAPI = {
+  async getDetails(voucherId: number): Promise<VoucherDetails> {
+    const response = await api.get(`/vouchers/${voucherId}`);
+    return unwrapData<VoucherDetails>(response);
   }
 };
 

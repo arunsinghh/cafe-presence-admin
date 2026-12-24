@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { NavLink } from "react-router-dom";
 import {
   BarChart3,
@@ -11,19 +11,22 @@ import {
   TerminalSquare,
   Settings,
   Sparkles,
-  Coffee,
   X,
   type LucideIcon
 } from "lucide-react";
 
 import { useAuthStore } from "../store/auth.store";
 import { hasPermission, type AppPermission } from "../lib/permissions";
+import { cafeConfigAPI } from "../services/api";
+import { CROTO_BRAND, formatBusinessHours } from "../lib/format";
+import type { CafeConfig } from "../types";
 
 interface NavItem {
   to: string;
   label: string;
   Icon: LucideIcon;
   permissions?: AppPermission[];
+  requireAdmin?: boolean;
 }
 
 const navItems: NavItem[] = [
@@ -32,8 +35,8 @@ const navItems: NavItem[] = [
   { to: "/devices", label: "Devices", Icon: Smartphone, permissions: ["CUSTOMER_VIEW", "CUSTOMER_MANAGE"] },
   { to: "/presence", label: "Presence", Icon: MapPinCheck, permissions: ["PRESENCE_VIEW", "PRESENCE_MANAGE"] },
   { to: "/vouchers", label: "Vouchers", Icon: Ticket, permissions: ["VOUCHER_VIEW", "VOUCHER_MANAGE", "VOUCHER_CREATE"] },
-  { to: "/redeem", label: "Redeem", Icon: ScanLine, permissions: ["VOUCHER_REDEEM", "VOUCHER_MANAGE"] },
-  { to: "/employees", label: "Employees", Icon: UserCog, permissions: ["EMPLOYEE_VIEW", "EMPLOYEE_MANAGE"] },
+  { to: "/redeem", label: "Redeem", Icon: ScanLine, permissions: ["VOUCHER_REDEEM"] },
+  { to: "/employees", label: "Employees", Icon: UserCog, requireAdmin: true },
   { to: "/audit-logs", label: "Audit Logs", Icon: TerminalSquare, permissions: ["AUDIT_LOG_VIEW"] },
   { to: "/benefits", label: "Benefits", Icon: Sparkles, permissions: ["CAFE_CONFIG_VIEW", "CAFE_CONFIG_MANAGE"] },
   { to: "/settings", label: "Settings", Icon: Settings, permissions: ["CAFE_CONFIG_VIEW", "CAFE_CONFIG_MANAGE"] }
@@ -51,10 +54,36 @@ export default function Sidebar({
   onClose
 }: SidebarProps) {
   const employee = useAuthStore((state) => state.employee);
+  const [publicInfo, setPublicInfo] = useState<CafeConfig | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    cafeConfigAPI
+      .getPublicConfig()
+      .then((data) => {
+        if (active && data) setPublicInfo(data);
+      })
+      .catch(() => {
+        // fallback to CROTO_BRAND defaults
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const visibleLinks = useMemo(
-    () => navItems.filter((item) => hasPermission(employee, item.permissions)),
+    () =>
+      navItems.filter((item) => {
+        if (item.requireAdmin) return employee?.role === "ADMIN";
+        return hasPermission(employee, item.permissions);
+      }),
     [employee]
   );
+
+  const cafeName = publicInfo?.cafeName || CROTO_BRAND.name;
+  const address = publicInfo?.address || CROTO_BRAND.address;
+  const hours = formatBusinessHours(publicInfo?.openingTime, publicInfo?.closingTime);
+
   return (
     <>
       <div
@@ -75,24 +104,28 @@ export default function Sidebar({
       >
         <div className="flex h-20 items-center justify-between border-b border-border px-4">
           <div
-            className={`flex items-center gap-3 ${
+            className={`flex items-center ${
               collapsed ? "mx-auto" : ""
             }`}
           >
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-accent-gold/30 bg-accent-gold/10 text-accent-gold">
-              <Coffee size={20} />
-            </div>
-
-            {!collapsed && (
-              <div>
-                <p className="font-display text-lg font-semibold">
-                  The Secret Brew
-                </p>
-
-                <p className="font-mono text-[9px] uppercase tracking-[0.25em] text-text-secondary">
-                  Private Club
-                </p>
-              </div>
+            {collapsed ? (
+              <img
+                src="/brand/croto-mark.png"
+                alt={cafeName}
+                width={160}
+                height={160}
+                decoding="async"
+                className="h-10 w-10 rounded-xl object-contain"
+              />
+            ) : (
+              <img
+                src="/brand/croto-wordmark.png"
+                alt={cafeName}
+                width={520}
+                height={271}
+                decoding="async"
+                className="h-12 w-auto max-w-[180px] rounded-lg object-contain"
+              />
             )}
           </div>
 
@@ -140,14 +173,12 @@ export default function Sidebar({
         </nav>
 
         {!collapsed && (
-          <div className="border-t border-border p-4">
-            <p className="font-mono text-[10px] uppercase tracking-wider text-text-secondary">
-              Secure Console
+          <div className="border-t border-border p-4 space-y-1">
+            <p className="font-mono text-[10px] uppercase tracking-wider text-accent-gold">
+              {cafeName}
             </p>
-
-            <p className="mt-1 text-xs text-text-secondary">
-              Presence Control System v2
-            </p>
+            <p className="text-xs text-text-secondary">{address}</p>
+            <p className="font-mono text-[11px] text-text-secondary">{hours}</p>
           </div>
         )}
       </aside>

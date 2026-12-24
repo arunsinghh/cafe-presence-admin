@@ -1218,12 +1218,12 @@ export default function Login() {
   const [
     email,
     setEmail
-  ] = useState("admin@cafe.com");
+  ] = useState("");
 
   const [
     password,
     setPassword
-  ] = useState("Admin@123");
+  ] = useState("");
 
   const [
     busy,
@@ -1382,28 +1382,6 @@ export default function Login() {
             )}
           </button>
         </form>
-
-        <div className="mt-7 border-t border-border pt-5">
-          <p className="mb-2 text-center text-[10px] font-semibold uppercase tracking-[0.2em] text-text-secondary">
-            Demo Access
-          </p>
-
-          <div className="space-y-2 font-mono text-[11px] text-text-secondary">
-            <div className="rounded-input bg-background p-2.5">
-              <span className="text-accent-gold">
-                Admin:
-              </span>{" "}
-              admin@cafe.com / Admin@123
-            </div>
-
-            <div className="rounded-input bg-background p-2.5">
-              <span className="text-accent-gold">
-                Staff:
-              </span>{" "}
-              staff@cafe.com / Staff@123
-            </div>
-          </div>
-        </div>
       </div>
     </div>
   );

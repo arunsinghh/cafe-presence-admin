@@ -11,6 +11,8 @@ import {
 } from "lucide-react";
 
 import api, { apiMessage, unwrapData } from "../services/api";
+import { useAuthStore } from "../store/auth.store";
+import { hasPermission } from "../lib/permissions";
 import type { Benefit } from "../types";
 
 import Drawer from "../components/Drawer";
@@ -38,6 +40,9 @@ const initialForm: BenefitForm = {
 };
 
 export default function Benefits() {
+  const me = useAuthStore((state) => state.employee);
+  const canManageBenefits = hasPermission(me, ["CAFE_CONFIG_MANAGE"]);
+
   const [benefits, setBenefits] = useState<Benefit[]>([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -87,6 +92,7 @@ export default function Benefits() {
 
   const handleCreate = async (e: FormEvent) => {
     e.preventDefault();
+    if (!canManageBenefits) return;
     setBusy(true);
     setError("");
 
@@ -119,6 +125,7 @@ export default function Benefits() {
   };
 
   const openEditDrawer = (b: Benefit) => {
+    if (!canManageBenefits) return;
     setEditingBenefit(b);
     setEditForm({
       title: b.title,
@@ -133,7 +140,7 @@ export default function Benefits() {
 
   const handleUpdate = async (e: FormEvent) => {
     e.preventDefault();
-    if (!editingBenefit) return;
+    if (!editingBenefit || !canManageBenefits) return;
 
     setBusy(true);
     setError("");
@@ -167,6 +174,7 @@ export default function Benefits() {
   };
 
   const handleToggleActive = async (b: Benefit) => {
+    if (!canManageBenefits) return;
     setBusy(true);
     setError("");
 
@@ -183,6 +191,7 @@ export default function Benefits() {
   };
 
   const handleMoveOrder = async (b: Benefit, direction: "up" | "down") => {
+    if (!canManageBenefits) return;
     const newOrder = direction === "up" ? Math.max(0, b.displayOrder - 1) : b.displayOrder + 1;
     if (newOrder === b.displayOrder) return;
 
@@ -198,7 +207,7 @@ export default function Benefits() {
   };
 
   const handleDelete = async () => {
-    if (!deleteConfirm) return;
+    if (!deleteConfirm || !canManageBenefits) return;
 
     setBusy(true);
     setError("");
@@ -245,23 +254,25 @@ export default function Benefits() {
             Refresh
           </button>
 
-          <button
-            type="button"
-            onClick={() => {
-              setCreateForm({
-                title: "",
-                description: "",
-                displayOrder: benefits.length + 1,
-                active: true
-              });
-              setCreateImageFile(null);
-              setCreateDrawer(true);
-            }}
-            className="gold-button"
-          >
-            <Plus size={16} />
-            Create Benefit
-          </button>
+          {canManageBenefits && (
+            <button
+              type="button"
+              onClick={() => {
+                setCreateForm({
+                  title: "",
+                  description: "",
+                  displayOrder: benefits.length + 1,
+                  active: true
+                });
+                setCreateImageFile(null);
+                setCreateDrawer(true);
+              }}
+              className="gold-button"
+            >
+              <Plus size={16} />
+              Create Benefit
+            </button>
+          )}
         </div>
       </div>
 
@@ -291,6 +302,7 @@ export default function Benefits() {
                     alt={benefit.title}
                     className="h-full w-full object-cover"
                     loading="lazy"
+                    decoding="async"
                   />
                 </div>
               ) : (
@@ -317,61 +329,63 @@ export default function Benefits() {
               </p>
             </div>
 
-            <div className="flex items-center justify-between border-t border-border pt-3 text-xs">
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  title="Move Order Up"
-                  disabled={busy || benefit.displayOrder <= 0}
-                  onClick={() => void handleMoveOrder(benefit, "up")}
-                  className="ghost-button p-1 text-xs"
-                >
-                  <ArrowUp size={13} />
-                </button>
-                <button
-                  type="button"
-                  title="Move Order Down"
-                  disabled={busy}
-                  onClick={() => void handleMoveOrder(benefit, "down")}
-                  className="ghost-button p-1 text-xs"
-                >
-                  <ArrowDown size={13} />
-                </button>
+            {canManageBenefits && (
+              <div className="flex items-center justify-between border-t border-border pt-3 text-xs">
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    title="Move Order Up"
+                    disabled={busy || benefit.displayOrder <= 0}
+                    onClick={() => void handleMoveOrder(benefit, "up")}
+                    className="ghost-button p-1 text-xs"
+                  >
+                    <ArrowUp size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    title="Move Order Down"
+                    disabled={busy}
+                    onClick={() => void handleMoveOrder(benefit, "down")}
+                    className="ghost-button p-1 text-xs"
+                  >
+                    <ArrowDown size={13} />
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleToggleActive(benefit)}
+                    className={`text-[11px] font-semibold uppercase px-2.5 py-1 rounded-badge transition ${
+                      benefit.active
+                        ? "bg-accent-gold/10 text-accent-gold border border-accent-gold/30 hover:bg-accent-gold/20"
+                        : "bg-surface text-text-secondary border border-border hover:text-text-primary"
+                    }`}
+                  >
+                    {benefit.active ? "Active" : "Inactive"}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => openEditDrawer(benefit)}
+                    className="ghost-button text-xs py-1 px-2.5"
+                  >
+                    <Edit2 size={13} />
+                    Edit
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setDeleteConfirm(benefit)}
+                    className="danger-button text-xs py-1 px-2"
+                    title="Delete benefit"
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
               </div>
-
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void handleToggleActive(benefit)}
-                  className={`text-[11px] font-semibold uppercase px-2.5 py-1 rounded-badge transition ${
-                    benefit.active
-                      ? "bg-accent-gold/10 text-accent-gold border border-accent-gold/30 hover:bg-accent-gold/20"
-                      : "bg-surface text-text-secondary border border-border hover:text-text-primary"
-                  }`}
-                >
-                  {benefit.active ? "Active" : "Inactive"}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => openEditDrawer(benefit)}
-                  className="ghost-button text-xs py-1 px-2.5"
-                >
-                  <Edit2 size={13} />
-                  Edit
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setDeleteConfirm(benefit)}
-                  className="danger-button text-xs py-1 px-2"
-                  title="Delete benefit"
-                >
-                  <Trash2 size={13} />
-                </button>
-              </div>
-            </div>
+            )}
           </div>
         ))}
 
@@ -429,30 +443,34 @@ export default function Benefits() {
                       <StatusBadge value={b.active ? "ACTIVE" : "INACTIVE"} />
                     </td>
                     <td className="px-3 py-3">
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => openEditDrawer(b)}
-                          className="ghost-button py-1 px-2 text-xs"
-                        >
-                          <Edit2 size={12} />
-                          Edit
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleToggleActive(b)}
-                          className="ghost-button py-1 px-2 text-xs"
-                        >
-                          {b.active ? "Deactivate" : "Activate"}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setDeleteConfirm(b)}
-                          className="danger-button py-1 px-2 text-xs"
-                        >
-                          <Trash2 size={12} />
-                        </button>
-                      </div>
+                      {canManageBenefits ? (
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => openEditDrawer(b)}
+                            className="ghost-button py-1 px-2 text-xs"
+                          >
+                            <Edit2 size={12} />
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleActive(b)}
+                            className="ghost-button py-1 px-2 text-xs"
+                          >
+                            {b.active ? "Deactivate" : "Activate"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDeleteConfirm(b)}
+                            className="danger-button py-1 px-2 text-xs"
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+                      ) : (
+                        <span className="text-text-secondary">View only</span>
+                      )}
                     </td>
                   </tr>
                 ))}

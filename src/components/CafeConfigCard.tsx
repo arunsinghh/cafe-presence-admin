@@ -4,6 +4,7 @@ import { AlertCircle, CheckCircle, Loader, MapPin } from "lucide-react";
 import type { CafeConfig } from "../types";
 import { cafeConfigAPI, apiMessage } from "../services/api";
 import { useAuthStore } from "../store/auth.store";
+import { CROTO_BRAND } from "../lib/format";
 import FormField from "./FormField";
 
 export default function CafeConfigCard() {
@@ -13,7 +14,12 @@ export default function CafeConfigCard() {
   const [, setConfig] = useState<CafeConfig | null>(null);
 
   const [formData, setFormData] = useState({
-    cafeName: "The Secret Brew",
+    cafeName: CROTO_BRAND.name as string,
+    address: CROTO_BRAND.address as string,
+    contactNumber: CROTO_BRAND.contactNumber as string,
+    email: CROTO_BRAND.email as string,
+    openingTime: CROTO_BRAND.openingTime as string,
+    closingTime: CROTO_BRAND.closingTime as string,
     latitude: "28.570468",
     longitude: "77.333510",
     allowedRadiusMeters: "50",
@@ -41,13 +47,18 @@ export default function CafeConfigCard() {
         if (data && active) {
           setConfig(data);
           setFormData({
-            cafeName: data.cafeName,
+            cafeName: data.cafeName || CROTO_BRAND.name,
+            address: data.address ?? CROTO_BRAND.address,
+            contactNumber: data.contactNumber ?? CROTO_BRAND.contactNumber,
+            email: data.email ?? CROTO_BRAND.email,
+            openingTime: data.openingTime ?? CROTO_BRAND.openingTime,
+            closingTime: data.closingTime ?? CROTO_BRAND.closingTime,
             latitude: data.latitude.toString(),
             longitude: data.longitude.toString(),
             allowedRadiusMeters: data.allowedRadiusMeters.toString(),
-            qrValiditySeconds: data.qrValiditySeconds.toString(),
-            qrRotationSeconds: data.qrRotationSeconds.toString(),
-            loyaltyPointsPerUnit: data.loyaltyPointsPerUnit.toString(),
+            qrValiditySeconds: (data.qrValiditySeconds ?? 60).toString(),
+            qrRotationSeconds: (data.qrRotationSeconds ?? 30).toString(),
+            loyaltyPointsPerUnit: (data.loyaltyPointsPerUnit ?? 1).toString(),
             isPresenceEnabled: data.isPresenceEnabled
           });
         }
@@ -83,6 +94,11 @@ export default function CafeConfigCard() {
 
     if (!formData.cafeName.trim()) {
       newErrors.cafeName = "Cafe name is required";
+    }
+
+    const trimmedEmail = formData.email.trim();
+    if (trimmedEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+      newErrors.email = "Please enter a valid email address";
     }
 
     const latitude = parseFloat(formData.latitude);
@@ -133,6 +149,11 @@ export default function CafeConfigCard() {
 
       const payload = {
         cafeName: formData.cafeName.trim(),
+        address: formData.address.trim() || null,
+        contactNumber: formData.contactNumber.trim() || null,
+        email: formData.email.trim() || null,
+        openingTime: formData.openingTime.trim() || null,
+        closingTime: formData.closingTime.trim() || null,
         latitude: parseFloat(formData.latitude),
         longitude: parseFloat(formData.longitude),
         allowedRadiusMeters: parseFloat(formData.allowedRadiusMeters),
@@ -185,7 +206,7 @@ export default function CafeConfigCard() {
             Cafe Configuration
           </p>
           <p className="mt-1 text-xs text-text-secondary">
-            Configure physical cafe coordinates for GPS verification (authorized radius: 50m).
+            Configure official CROTO details and physical cafe coordinates for GPS verification.
           </p>
         </div>
       </div>
@@ -223,12 +244,82 @@ export default function CafeConfigCard() {
                   setFormData((prev) => ({ ...prev, cafeName: e.target.value }))
                 }
                 className={`premium-input ${errors.cafeName ? "border-accent-red" : ""}`}
-                placeholder="Enter cafe name"
+                placeholder="CROTO"
               />
               {errors.cafeName && (
                 <p className="mt-1 text-xs text-accent-red">{errors.cafeName}</p>
               )}
             </FormField>
+
+            <FormField label="Address">
+              <input
+                type="text"
+                disabled={loading}
+                value={formData.address}
+                onChange={(e) =>
+                  setFormData((prev) => ({ ...prev, address: e.target.value }))
+                }
+                className="premium-input"
+                placeholder="YP 06 Sec 144 Noida"
+              />
+            </FormField>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <FormField label="Contact Number">
+                <input
+                  type="tel"
+                  disabled={loading}
+                  value={formData.contactNumber}
+                  onChange={(e) =>
+                    setFormData((prev) => ({ ...prev, contactNumber: e.target.value }))
+                  }
+                  className="premium-input font-mono"
+                  placeholder="+91 9818668812"
+                />
+              </FormField>
+
+              <FormField label="Email">
+                <input
+                  type="email"
+                  disabled={loading}
+                  value={formData.email}
+                  onChange={(e) =>
+                    setFormData((prev) => ({ ...prev, email: e.target.value }))
+                  }
+                  className={`premium-input ${errors.email ? "border-accent-red" : ""}`}
+                  placeholder="crotocoffee@gmail.com"
+                />
+                {errors.email && (
+                  <p className="mt-1 text-xs text-accent-red">{errors.email}</p>
+                )}
+              </FormField>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <FormField label="Opening Time">
+                <input
+                  type="time"
+                  disabled={loading}
+                  value={formData.openingTime}
+                  onChange={(e) =>
+                    setFormData((prev) => ({ ...prev, openingTime: e.target.value }))
+                  }
+                  className="premium-input font-mono"
+                />
+              </FormField>
+
+              <FormField label="Closing Time">
+                <input
+                  type="time"
+                  disabled={loading}
+                  value={formData.closingTime}
+                  onChange={(e) =>
+                    setFormData((prev) => ({ ...prev, closingTime: e.target.value }))
+                  }
+                  className="premium-input font-mono"
+                />
+              </FormField>
+            </div>
 
             <div className="grid gap-3 sm:grid-cols-2">
               <FormField label="Latitude">

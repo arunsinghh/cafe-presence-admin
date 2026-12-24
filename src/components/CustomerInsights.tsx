@@ -1,15 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity,
-  AlertCircle,
   Calendar,
   ChevronLeft,
   ChevronRight,
   Clock,
   Coffee,
-  Filter,
   Flame,
-  HelpCircle,
   RefreshCw,
   Search,
   Sparkles,
@@ -25,8 +21,7 @@ import {
   YAxis,
   CartesianGrid,
   Tooltip,
-  ResponsiveContainer,
-  Legend
+  ResponsiveContainer
 } from "recharts";
 
 import { analyticsAPI, apiMessage } from "../services/api";
@@ -42,9 +37,17 @@ import type {
 } from "../types";
 import ErrorBanner from "./ErrorBanner";
 import Loading from "./Loading";
-import StatusBadge from "./StatusBadge";
 
 type DateRangePreset = "TODAY" | "7_DAYS" | "30_DAYS" | "CUSTOM";
+
+function toKolkataDateString(date: Date): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).format(date);
+}
 
 export default function CustomerInsights() {
   const me = useAuthStore((state) => state.employee);
@@ -76,23 +79,23 @@ export default function CustomerInsights() {
 
   const searchReqIdRef = useRef(0);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const prevSearchRef = useRef(search);
 
-  // Compute calculated date range for backend request
+  // Compute calculated date range in Asia/Kolkata calendar dates
   const computedDateRange = useMemo(() => {
     const now = new Date();
-    // Use ISO date strings
-    const todayStr = now.toISOString().slice(0, 10);
+    const todayStr = toKolkataDateString(now);
 
     if (datePreset === "TODAY") {
       return { from: todayStr, to: todayStr, label: "Today" };
     }
     if (datePreset === "7_DAYS") {
       const past7 = new Date(now.getTime() - 6 * 24 * 60 * 60 * 1000);
-      return { from: past7.toISOString().slice(0, 10), to: todayStr, label: "Last 7 Days" };
+      return { from: toKolkataDateString(past7), to: todayStr, label: "Last 7 Days" };
     }
     if (datePreset === "30_DAYS") {
       const past30 = new Date(now.getTime() - 29 * 24 * 60 * 60 * 1000);
-      return { from: past30.toISOString().slice(0, 10), to: todayStr, label: "Last 30 Days" };
+      return { from: toKolkataDateString(past30), to: todayStr, label: "Last 30 Days" };
     }
     // CUSTOM
     return {
@@ -158,15 +161,25 @@ export default function CustomerInsights() {
     }
   }, [computedDateRange, page, search, segment, category]);
 
-  // Debounced effect for search / filters
+  // Trigger immediate fetch on mount and non-search filters; debounce ONLY search input
   useEffect(() => {
+    const searchChanged = prevSearchRef.current !== search;
+    prevSearchRef.current = search;
+
     const timer = setTimeout(() => {
-      void loadData(1, search, segment, category);
       setPage(1);
-    }, 300);
+      void loadData(1, search, segment, category);
+    }, searchChanged ? 300 : 0);
 
     return () => clearTimeout(timer);
   }, [search, segment, category, computedDateRange]);
+
+  // Cancel any in-flight analytics request on unmount
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
 
   // Handle explicit page changes
   const handlePageChange = (newPage: number) => {
@@ -487,11 +500,12 @@ export default function CustomerInsights() {
           {/* Segment Filter */}
           <div className="w-full md:w-56">
             <select
+              aria-label="Filter by visit segment"
               value={segment}
               onChange={(e) => setSegment(e.target.value as InsightSegment)}
               className="premium-input text-xs"
             >
-              <option value="ALL">All Visit Habits</option>
+              <option value="ALL">All Customers</option>
               <option value="VISITED_TODAY">Visited Today</option>
               <option value="DAILY_REGULAR">Daily Regulars (7/7 days)</option>
               <option value="FREQUENT_WEEKLY">Frequent Weekly (4–6 days)</option>
@@ -501,42 +515,21 @@ export default function CustomerInsights() {
           </div>
 
           {/* Category Filter */}
-          <div className="w-full md:w-52">
+          <div className="w-full md:w-56">
             <select
+              aria-label="Filter by most-redeemed voucher category"
               value={category}
               onChange={(e) => setCategory(e.target.value as InsightCategory)}
               className="premium-input text-xs"
             >
-              <option value="ALL">All Redemptions</option>
-              <option value="FOOD">Food Category</option>
-              <option value="DRINK">Drink Category</option>
-              <option value="OTHER">Other Category</option>
-              <option value="UNKNOWN">Unknown / No Redemptions</option>
+              <option value="ALL">All Categories</option>
+              <option value="FOOD">Most-redeemed: Food</option>
+              <option value="DRINK">Most-redeemed: Drink</option>
+              <option value="OTHER">Most-redeemed: Other</option>
+              <option value="UNKNOWN">Unknown Preference</option>
             </select>
           </div>
-        </div>
 
-        {/* Active Filter Indicators */}
-        <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] text-text-secondary">
-          <span className="font-semibold uppercase tracking-wider text-[10px]">Active Filters:</span>
-          <span className="rounded-input border border-border bg-background px-2 py-0.5 font-mono">
-            Range: {computedDateRange.label}
-          </span>
-          {segment !== "ALL" && (
-            <span className="rounded-input border border-accent-gold/40 bg-accent-gold/10 text-accent-gold px-2 py-0.5">
-              Habit: {segment.replace(/_/g, " ")}
-            </span>
-          )}
-          {category !== "ALL" && (
-            <span className="rounded-input border border-accent-blue/40 bg-accent-blue/10 text-accent-blue px-2 py-0.5">
-              Voucher Preference: {category}
-            </span>
-          )}
-          {search && (
-            <span className="rounded-input border border-border bg-background px-2 py-0.5">
-              Search: "{search}"
-            </span>
-          )}
           {(segment !== "ALL" || category !== "ALL" || search) && (
             <button
               type="button"
@@ -545,9 +538,9 @@ export default function CustomerInsights() {
                 setCategory("ALL");
                 setSearch("");
               }}
-              className="text-text-secondary hover:text-text-primary underline ml-1"
+              className="text-xs text-accent-gold hover:underline shrink-0"
             >
-              Reset Filters
+              Reset
             </button>
           )}
         </div>

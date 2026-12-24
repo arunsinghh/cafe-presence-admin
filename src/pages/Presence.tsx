@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { MapPinCheck, RefreshCw } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ChevronLeft, ChevronRight, MapPinCheck, RefreshCw } from "lucide-react";
 
 import api, { apiMessage, unwrapData } from "../services/api";
 import type { PresenceLog } from "../types";
@@ -10,42 +10,84 @@ import SearchInput from "../components/SearchInput";
 import ErrorBanner from "../components/ErrorBanner";
 import { formatDate } from "../lib/format";
 
+const PRESENCE_PAGE_SIZE = 25;
+
 export default function Presence() {
   const [logs, setLogs] = useState<PresenceLog[]>([]);
+  const [totalLogs, setTotalLogs] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [page, setPage] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [result, setResult] = useState("ALL");
   const [method, setMethod] = useState("ALL");
   const [customer, setCustomer] = useState("");
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const abortRef = useRef<AbortController | null>(null);
+  const isInitialRef = useRef(true);
+
+  const load = useCallback(async (targetPage = page, targetResult = result) => {
+    if (abortRef.current) {
+      abortRef.current.abort();
+    }
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    if (isInitialRef.current) {
+      setLoading(true);
+    }
     setError("");
 
     try {
-      const response = await api.get("/presence/logs?limit=100");
-      const resData = unwrapData<{ logs?: PresenceLog[] } | PresenceLog[]>(response);
+      const params = new URLSearchParams();
+      params.set("limit", String(PRESENCE_PAGE_SIZE));
+      params.set("offset", String(targetPage * PRESENCE_PAGE_SIZE));
+      if (targetResult !== "ALL") {
+        params.set("result", targetResult);
+      }
+
+      const response = await api.get(`/presence/logs?${params.toString()}`, {
+        signal: controller.signal
+      });
+      if (controller.signal.aborted) return;
+
+      const rawData = response.data as { pagination?: { total?: number; hasMore?: boolean } };
+      const resData = unwrapData<{ logs?: PresenceLog[]; pagination?: { total?: number; hasMore?: boolean } } | PresenceLog[]>(response);
       const logList = Array.isArray(resData) ? resData : (resData?.logs ?? []);
+      const paginationInfo = !Array.isArray(resData) && resData?.pagination ? resData.pagination : rawData?.pagination;
+
       setLogs(logList);
-    } catch (requestError) {
+      setTotalLogs(paginationInfo?.total ?? logList.length);
+      setHasMore(Boolean(paginationInfo?.hasMore));
+    } catch (requestError: any) {
+      if (requestError?.name === "CanceledError" || requestError?.code === "ERR_CANCELED") {
+        return;
+      }
       setError(apiMessage(requestError));
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) {
+        isInitialRef.current = false;
+        setLoading(false);
+      }
     }
-  }, []);
+  }, [page, result]);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    void load(page, result);
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, [page, result]);
 
   const filtered = useMemo(() => {
+    const q = customer.trim().toLowerCase();
     return logs.filter((log) => {
       const resultMatches = result === "ALL" || log.result === result;
       const methodMatches = method === "ALL" || log.method === method;
       const customerMatches =
-        !customer ||
-        String(log.customerId) === customer ||
-        log.customer?.name?.toLowerCase().includes(customer.toLowerCase());
+        !q ||
+        String(log.customerId) === q ||
+        log.customer?.name?.toLowerCase().includes(q);
 
       return resultMatches && methodMatches && customerMatches;
     });
@@ -71,7 +113,7 @@ export default function Presence() {
         </div>
 
         <div className="flex gap-2">
-          <button type="button" onClick={() => void load()} className="ghost-button">
+          <button type="button" onClick={() => void load(page, result)} className="ghost-button">
             <RefreshCw size={16} />
             Refresh
           </button>
@@ -101,7 +143,10 @@ export default function Presence() {
           <select
             className="premium-input"
             value={result}
-            onChange={(event) => setResult(event.target.value)}
+            onChange={(event) => {
+              setResult(event.target.value);
+              setPage(0);
+            }}
           >
             <option value="ALL">All results</option>
             <option value="SUCCESS">Success (Within 50m)</option>
@@ -198,6 +243,36 @@ export default function Presence() {
             </div>
           )}
         </div>
+
+        {(page > 0 || hasMore) && (
+          <div className="flex items-center justify-between border-t border-border bg-background/40 px-4 py-3 text-xs">
+            <span className="font-mono text-text-secondary">
+              {totalLogs > 0
+                ? `${page * PRESENCE_PAGE_SIZE + 1}–${Math.min((page + 1) * PRESENCE_PAGE_SIZE, totalLogs)} of ${totalLogs}`
+                : "0 logs"}
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={page === 0}
+                onClick={() => setPage((p) => Math.max(0, p - 1))}
+                className="ghost-button py-1 px-2.5 text-xs disabled:opacity-30"
+              >
+                <ChevronLeft size={14} />
+                Previous
+              </button>
+              <button
+                type="button"
+                disabled={!hasMore}
+                onClick={() => setPage((p) => p + 1)}
+                className="ghost-button py-1 px-2.5 text-xs disabled:opacity-30"
+              >
+                Next
+                <ChevronRight size={14} />
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

@@ -1,10 +1,11 @@
-import { type FormEvent, useState } from "react";
-import { Coffee, LockKeyhole, Mail, ShieldCheck } from "lucide-react";
+import { type FormEvent, useEffect, useState } from "react";
+import { LockKeyhole, Mail, Phone, MapPin, Clock, ShieldCheck } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 
-import api, { TOKEN_KEY, apiMessage, unwrapData } from "../services/api";
+import api, { apiMessage, cafeConfigAPI, unwrapData } from "../services/api";
 import { useAuthStore } from "../store/auth.store";
-import type { Employee } from "../types";
+import { CROTO_BRAND, formatBusinessHours, sanitizeMailtoHref, sanitizeTelHref } from "../lib/format";
+import type { CafeConfig, Employee } from "../types";
 import ErrorBanner from "../components/ErrorBanner";
 
 export default function Login() {
@@ -12,9 +13,33 @@ export default function Login() {
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [publicInfo, setPublicInfo] = useState<CafeConfig | null>(null);
 
   const navigate = useNavigate();
   const setAuth = useAuthStore((state) => state.setAuth);
+
+  useEffect(() => {
+    let active = true;
+    cafeConfigAPI
+      .getPublicConfig()
+      .then((data) => {
+        if (active && data) setPublicInfo(data);
+      })
+      .catch(() => {
+        // fallback to official CROTO_BRAND constants
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const cafeName = publicInfo?.cafeName || CROTO_BRAND.name;
+  const address = publicInfo?.address || CROTO_BRAND.address;
+  const contactNumber = publicInfo?.contactNumber || CROTO_BRAND.contactNumber;
+  const contactEmail = publicInfo?.email || CROTO_BRAND.email;
+  const hours = formatBusinessHours(publicInfo?.openingTime, publicInfo?.closingTime);
+  const telHref = sanitizeTelHref(contactNumber);
+  const mailtoHref = sanitizeMailtoHref(contactEmail);
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -53,14 +78,17 @@ export default function Login() {
 
       <div className="premium-card relative w-full max-w-md p-7 md:p-9">
         <div className="mb-8 text-center">
-          <div className="mx-auto mb-5 flex h-14 w-14 items-center justify-center rounded-2xl border border-accent-gold/30 bg-accent-gold/10 text-accent-gold shadow-[0_0_35px_rgba(224,185,115,0.08)]">
-            <Coffee size={27} />
-          </div>
+          <img
+            src="/brand/croto-wordmark.png"
+            alt={cafeName}
+            width={520}
+            height={271}
+            decoding="async"
+            className="mx-auto mb-4 w-full max-w-[260px] rounded-xl object-contain"
+          />
 
-          <h1 className="font-display text-3xl font-semibold">The Secret Brew</h1>
-
-          <p className="mt-2 text-sm text-text-secondary">
-            Private club operations console
+          <p className="text-sm text-text-secondary">
+            Operations Console
           </p>
         </div>
 
@@ -83,7 +111,7 @@ export default function Login() {
                 onChange={(event) => setEmail(event.target.value)}
                 required
                 autoComplete="off"
-                placeholder="name@cafe.com"
+                placeholder="name@croto.in"
               />
             </div>
           </label>
@@ -129,21 +157,41 @@ export default function Login() {
           </button>
         </form>
 
-        <div className="mt-7 border-t border-border pt-5">
-          <p className="mb-2 text-center text-[10px] font-semibold uppercase tracking-[0.2em] text-text-secondary">
-            Demo Access
+        <div className="mt-7 border-t border-border pt-5 text-[11px] text-text-secondary space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-semibold text-accent-gold">{cafeName}</span>
+            <span className="flex items-center gap-1 font-mono">
+              <Clock size={12} className="text-accent-gold" />
+              {hours}
+            </span>
+          </div>
+          <p className="flex items-center gap-1.5">
+            <MapPin size={12} className="text-accent-gold shrink-0" />
+            <span>{address}</span>
           </p>
-
-          <div className="space-y-2 font-mono text-[11px] text-text-secondary">
-            <div className="rounded-input bg-background p-2.5">
-              <span className="text-accent-gold">Admin:</span> admin@cafe.com /
-              Admin@123
-            </div>
-
-            <div className="rounded-input bg-background p-2.5">
-              <span className="text-accent-gold">Staff:</span> staff@cafe.com /
-              Staff@123
-            </div>
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 font-mono">
+            {telHref ? (
+              <a href={telHref} className="inline-flex items-center gap-1 hover:text-accent-gold transition">
+                <Phone size={12} className="text-accent-gold" />
+                {contactNumber}
+              </a>
+            ) : (
+              <span className="inline-flex items-center gap-1">
+                <Phone size={12} className="text-accent-gold" />
+                {contactNumber}
+              </span>
+            )}
+            {mailtoHref ? (
+              <a href={mailtoHref} className="inline-flex items-center gap-1 hover:text-accent-gold transition">
+                <Mail size={12} className="text-accent-gold" />
+                {contactEmail}
+              </a>
+            ) : (
+              <span className="inline-flex items-center gap-1">
+                <Mail size={12} className="text-accent-gold" />
+                {contactEmail}
+              </span>
+            )}
           </div>
         </div>
       </div>

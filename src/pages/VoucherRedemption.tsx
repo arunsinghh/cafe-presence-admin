@@ -1,20 +1,30 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import axios from "axios";
 import {
-  Barcode,
+  Camera,
+  CameraOff,
   CheckCircle2,
   KeyRound,
+  MessageCircle,
   QrCode,
   RefreshCw,
   RotateCcw,
-  ScanLine,
+  ShieldAlert,
   ShieldCheck,
   Ticket,
   UserCheck,
-  Usb
+  VideoOff
 } from "lucide-react";
 
+type JsQrFn = typeof import("jsqr").default;
+
+interface NativeBarcodeDetector {
+  detect(source: HTMLVideoElement): Promise<Array<{ rawValue?: string }>>;
+}
+
 import { apiMessage, voucherRedemptionAPI } from "../services/api";
+import { useAuthStore } from "../store/auth.store";
+import { hasPermission } from "../lib/permissions";
 import type { Customer, CustomerVoucher, Voucher } from "../types";
 import ErrorBanner from "../components/ErrorBanner";
 import StatusBadge from "../components/StatusBadge";
@@ -22,6 +32,14 @@ import Loading from "../components/Loading";
 import { formatDate, money } from "../lib/format";
 
 type RedemptionStep = "SCAN" | "VERIFYING_QR" | "OTP_INPUT" | "REDEEMING" | "SUCCESS";
+type CameraStatus = "IDLE" | "STARTING" | "ACTIVE" | "ERROR";
+
+interface OtpDeliveryInfo {
+  status?: string | null;
+  channel?: string | null;
+  maskedPhone?: string | null;
+  message?: string;
+}
 
 export const extractTokenString = (raw: unknown): string => {
   if (!raw) return "";
@@ -73,7 +91,7 @@ export const extractTokenString = (raw: unknown): string => {
   // Check if string is a URL containing token or code query param
   if (str.includes("?")) {
     try {
-      const url = new URL(str.startsWith("http") ? str : `http://localhost/${str}`);
+      const url = new URL(str.startsWith("http") ? str : `https://croto.local/${str}`);
       const param =
         url.searchParams.get("token") ||
         url.searchParams.get("qrToken") ||
@@ -102,76 +120,124 @@ export const extractTokenString = (raw: unknown): string => {
   return str.trim();
 };
 
+function getLastFourDigits(maskedPhone?: string | null): string {
+  if (!maskedPhone) return "";
+  const trimmed = maskedPhone.trim();
+  if (trimmed.length >= 4) {
+    return trimmed.slice(-4);
+  }
+  return trimmed;
+}
+
 export default function VoucherRedemption() {
+  const employee = useAuthStore((state) => state.employee);
+  const canRedeem = hasPermission(employee, ["VOUCHER_REDEEM"]);
+
   const [step, setStep] = useState<RedemptionStep>("SCAN");
   const [error, setError] = useState("");
 
-  // Scanner & Manual input states
-  const [scannerInput, setScannerInput] = useState("");
+  // Camera & Manual input states
+  const [cameraStatus, setCameraStatus] = useState<CameraStatus>("IDLE");
+  const [cameraError, setCameraError] = useState("");
   const [manualCode, setManualCode] = useState("");
-  const [isScannerFocused, setIsScannerFocused] = useState(true);
 
   // Scanned / Verified data
   const [scannedQr, setScannedQr] = useState("");
   const [voucher, setVoucher] = useState<Voucher | null>(null);
-  const [customer, setCustomer] = useState<Pick<Customer, "id" | "name" | "phone"> | null>(null);
+  const [customer, setCustomer] = useState<
+    (Pick<Customer, "id" | "name" | "phone"> & { maskedPhone?: string | null }) | null
+  >(null);
   const [customerVoucher, setCustomerVoucher] = useState<CustomerVoucher | null>(null);
+  const [otpDelivery, setOtpDelivery] = useState<OtpDeliveryInfo | null>(null);
 
   // OTP
   const [otp, setOtp] = useState("");
+  const [otpExpiresAt, setOtpExpiresAt] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [redemptionTime, setRedemptionTime] = useState<string | null>(null);
 
-  // References
-  const scannerInputRef = useRef<HTMLInputElement>(null);
+  // Camera & Scan-Once Guards
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const rafIdRef = useRef<number | null>(null);
+  const scanActiveRef = useRef(false);
+  const lastDecodeAtRef = useRef(0);
   const isProcessingRef = useRef(false);
+  const rejectedTokensRef = useRef<Set<string>>(new Set());
+  const barcodeDetectorRef = useRef<NativeBarcodeDetector | null>(null);
+  const jsQrRef = useRef<JsQrFn | null>(null);
+  const detectInFlightRef = useRef(false);
 
-  // Auto-focus scanner input when in SCAN step
-  useEffect(() => {
-    if (step === "SCAN") {
-      const timer = setTimeout(() => {
-        scannerInputRef.current?.focus();
-        setIsScannerFocused(true);
-      }, 100);
-      return () => clearTimeout(timer);
+  const stopCamera = useCallback(() => {
+    scanActiveRef.current = false;
+
+    if (rafIdRef.current !== null) {
+      cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
     }
-  }, [step]);
 
-  // Common Token Validation Function
+    if (streamRef.current) {
+      for (const track of streamRef.current.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // ignore track stop failures
+        }
+      }
+      streamRef.current = null;
+    }
+
+    if (videoRef.current) {
+      videoRef.current.pause();
+      videoRef.current.srcObject = null;
+    }
+
+    setCameraStatus("IDLE");
+  }, []);
+
+  // Common Token Validation Function (single API request per valid detected QR)
   const validateQrToken = useCallback(
     async (rawDecoded: unknown) => {
-      // Required console logging for exact token tracing
-      console.log("USB SCANNED VALUE:\n", rawDecoded);
+      if (!canRedeem) {
+        setError("You do not have permission to scan or redeem customer vouchers.");
+        return;
+      }
 
       const token = extractTokenString(rawDecoded);
-      console.log("VALUE SENT TO BACKEND:\n", token);
-
       if (!token) {
-        console.warn("[USB Scanner] Empty token extracted from scan");
+        setError("Detected QR code is empty or unreadable. Please scan a valid voucher QR.");
+        return;
+      }
+
+      if (rejectedTokensRef.current.has(token)) {
+        setError("This QR code is expired, invalid, or already used. Ask the customer to generate a new QR code.");
         return;
       }
 
       if (isProcessingRef.current) {
-        console.log("[USB Scanner] Validation already in progress, skipping duplicate scan");
         return;
       }
       isProcessingRef.current = true;
+
+      // Immediately stop any active camera stream before backend validation
+      stopCamera();
 
       // 1. Move to validating state immediately
       setStep("VERIFYING_QR");
       setScannedQr(token);
       setError("");
+      setOtpDelivery(null);
 
       // 2. Call authoritative backend validation API
       try {
         const result = await voucherRedemptionAPI.verifyQr(token);
-        console.log("[USB Scanner] Backend verifyQr response:", result);
 
         if (result && result.valid === false) {
+          rejectedTokensRef.current.add(token);
           setError(result.message || "Invalid or expired QR code presented.");
           setStep("SCAN");
-          setScannerInput("");
           isProcessingRef.current = false;
-          setTimeout(() => scannerInputRef.current?.focus(), 50);
           return;
         }
 
@@ -181,18 +247,26 @@ export default function VoucherRedemption() {
         setVoucher(result.voucher || result.customerVoucher?.voucher || null);
         setCustomer(result.customer || result.customerVoucher?.customer || null);
         setCustomerVoucher(result.customerVoucher || null);
+        setOtpDelivery({
+          status: result.otpDeliveryStatus ?? null,
+          channel: result.otpDeliveryChannel ?? null,
+          maskedPhone: result.maskedPhone ?? result.customer?.maskedPhone ?? null,
+          message: result.message
+        });
+        setOtpExpiresAt(result.otpExpiresAt ?? null);
+        setNowMs(Date.now());
         setStep("OTP_INPUT");
         isProcessingRef.current = false;
       } catch (err: unknown) {
-        console.error("[USB Scanner] QR Verification error:", err);
         let userMessage = "Failed to verify customer QR code. Please scan again.";
+        let isTerminalTokenFailure = false;
 
         if (axios.isAxiosError(err)) {
           const status = err.response?.status;
           const errData = err.response?.data as
             | {
                 message?: string;
-                errors?: { error?: string; expired?: boolean };
+                errors?: { error?: string; expired?: boolean; otpDeliveryStatus?: string; maskedPhone?: string };
               }
             | undefined;
           const errorCode = errData?.errors?.error;
@@ -200,66 +274,246 @@ export default function VoucherRedemption() {
 
           if (errorCode === "TOKEN_EXPIRED" || status === 410 || backendMsg.includes("expired")) {
             userMessage = "QR expired. Ask the customer to display the new QR.";
+            isTerminalTokenFailure = true;
           } else if (
             errorCode === "VOUCHER_ALREADY_REDEEMED" ||
+            errorCode === "TOKEN_ALREADY_SCANNED" ||
             status === 409 ||
             backendMsg.includes("already been redeemed") ||
-            backendMsg.includes("already redeemed")
+            backendMsg.includes("already redeemed") ||
+            backendMsg.includes("already been scanned")
           ) {
-            userMessage = "Voucher has already been redeemed.";
+            userMessage = errData?.message || "Voucher has already been redeemed or scanned.";
+            isTerminalTokenFailure = true;
           } else if (
             errorCode === "SESSION_CANCELLED" ||
             backendMsg.includes("cancelled")
           ) {
             userMessage = "Redemption session has been cancelled. Please generate a new QR.";
+            isTerminalTokenFailure = true;
           } else if (
             errorCode === "TOKEN_INVALID" ||
             status === 404 ||
             backendMsg.includes("invalid")
           ) {
             userMessage = "Invalid redemption token. Please ask the customer to display their active voucher QR.";
+            isTerminalTokenFailure = true;
           } else if (errData?.message) {
             userMessage = errData.message;
           }
         }
 
+        if (isTerminalTokenFailure) {
+          rejectedTokensRef.current.add(token);
+        }
+
         setError(userMessage);
         setStep("SCAN");
-        setScannerInput("");
         isProcessingRef.current = false;
-        setTimeout(() => scannerInputRef.current?.focus(), 50);
       }
     },
-    []
+    [canRedeem, stopCamera]
   );
 
-  // Handle USB Scanner keyboard/HID form submission or Enter key
-  const handleScannerSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const raw = scannerInputRef.current?.value || scannerInput;
-    if (!raw || !raw.trim()) return;
-    void validateQrToken(raw);
-  };
+  // Local frame scanning loop: fast-path native BarcodeDetector, fallback to downscaled canvas + dynamically loaded jsQR
+  const scanFrame = useCallback(() => {
+    if (!scanActiveRef.current) return;
 
-  const handleScannerKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      const raw = e.currentTarget.value || scannerInputRef.current?.value || scannerInput;
-      if (!raw || !raw.trim()) return;
-      void validateQrToken(raw);
-    }
-  };
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+    const now = performance.now();
 
-  const handleScannerChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const val = e.target.value;
-    setScannerInput(val);
-    if (val.includes("\n") || val.includes("\r")) {
-      const cleanVal = val.replace(/[\r\n]/g, "").trim();
-      if (cleanVal) {
-        void validateQrToken(cleanVal);
+    if (
+      video &&
+      video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
+      video.videoWidth > 0 &&
+      video.videoHeight > 0 &&
+      now - lastDecodeAtRef.current >= 150 &&
+      !detectInFlightRef.current
+    ) {
+      lastDecodeAtRef.current = now;
+
+      if (barcodeDetectorRef.current) {
+        detectInFlightRef.current = true;
+        barcodeDetectorRef.current
+          .detect(video)
+          .then((codes) => {
+            if (!scanActiveRef.current) return;
+            const rawValue = codes?.[0]?.rawValue?.trim();
+            if (rawValue) {
+              scanActiveRef.current = false;
+              void validateQrToken(rawValue);
+            }
+          })
+          .catch(() => {
+            // Fall back to jsQR if native detector fails
+            barcodeDetectorRef.current = null;
+          })
+          .finally(() => {
+            detectInFlightRef.current = false;
+          });
+      } else if (canvas && jsQrRef.current) {
+        const targetWidth = Math.min(video.videoWidth, 640);
+        const scale = targetWidth / video.videoWidth;
+        const targetHeight = Math.max(1, Math.round(video.videoHeight * scale));
+
+        if (canvas.width !== targetWidth || canvas.height !== targetHeight) {
+          canvas.width = targetWidth;
+          canvas.height = targetHeight;
+        }
+
+        const ctx = canvas.getContext("2d", { willReadFrequently: true });
+        if (ctx) {
+          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+          const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+          const decoded = jsQrRef.current(imageData.data, imageData.width, imageData.height, {
+            inversionAttempts: "attemptBoth"
+          });
+
+          if (decoded?.data && decoded.data.trim()) {
+            scanActiveRef.current = false;
+            void validateQrToken(decoded.data);
+            return;
+          }
+        }
       }
     }
-  };
+
+    if (scanActiveRef.current) {
+      rafIdRef.current = requestAnimationFrame(scanFrame);
+    }
+  }, [validateQrToken]);
+
+  const startCamera = useCallback(async () => {
+    if (!canRedeem || isProcessingRef.current) return;
+
+    setError("");
+    setCameraError("");
+
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function") {
+      setCameraStatus("ERROR");
+      setCameraError(
+        "Camera access is unavailable in this browser or context. Ensure HTTPS is active or use Manual Token Entry."
+      );
+      return;
+    }
+
+    stopCamera();
+    setCameraStatus("STARTING");
+
+    // Prepare native BarcodeDetector fast-path or lazily load jsQR fallback
+    const DetectorCtor = (window as unknown as { BarcodeDetector?: new (opts: { formats: string[] }) => NativeBarcodeDetector }).BarcodeDetector;
+    if (DetectorCtor && !barcodeDetectorRef.current) {
+      try {
+        barcodeDetectorRef.current = new DetectorCtor({ formats: ["qr_code"] });
+      } catch {
+        barcodeDetectorRef.current = null;
+      }
+    }
+
+    const decoderPromise =
+      !barcodeDetectorRef.current && !jsQrRef.current
+        ? import("jsqr").then((mod) => {
+            jsQrRef.current = mod.default;
+          })
+        : Promise.resolve();
+
+    try {
+      let mediaStream: MediaStream;
+      try {
+        mediaStream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: "environment" },
+            width: { ideal: 1280 },
+            height: { ideal: 720 }
+          },
+          audio: false
+        });
+      } catch (constraintErr: unknown) {
+        const errName = constraintErr instanceof Error ? constraintErr.name : "";
+        if (errName === "OverconstrainedError" || errName === "ConstraintNotSatisfiedError") {
+          mediaStream = await navigator.mediaDevices.getUserMedia({
+            video: true,
+            audio: false
+          });
+        } else {
+          throw constraintErr;
+        }
+      }
+
+      await decoderPromise;
+      streamRef.current = mediaStream;
+      setCameraStatus("ACTIVE");
+
+      // Attach stream once video element renders
+      requestAnimationFrame(async () => {
+        const video = videoRef.current;
+        if (!video || !streamRef.current) {
+          stopCamera();
+          return;
+        }
+        video.srcObject = streamRef.current;
+        try {
+          await video.play();
+        } catch {
+          // autoplay may resolve via onLoadedMetadata
+        }
+        scanActiveRef.current = true;
+        lastDecodeAtRef.current = 0;
+        rafIdRef.current = requestAnimationFrame(scanFrame);
+      });
+    } catch (err: unknown) {
+      stopCamera();
+      setCameraStatus("ERROR");
+      const errName = err instanceof Error ? err.name : "";
+
+      if (errName === "NotAllowedError" || errName === "PermissionDeniedError") {
+        setCameraError(
+          "Camera permission was denied. Allow camera access in your browser site settings and click Scan using Camera again."
+        );
+      } else if (errName === "NotFoundError" || errName === "DevicesNotFoundError") {
+        setCameraError(
+          "No camera hardware was detected on this device. Connect a camera or use Manual Token Entry."
+        );
+      } else if (errName === "NotReadableError" || errName === "TrackStartError") {
+        setCameraError(
+          "Camera is currently in use by another application or could not be accessed."
+        );
+      } else {
+        setCameraError(
+          err instanceof Error && err.message
+            ? `Unable to start camera: ${err.message}`
+            : "Unable to access device camera. Use Manual Token Entry below."
+        );
+      }
+    }
+  }, [canRedeem, scanFrame, stopCamera]);
+
+  // Always stop camera streams immediately when unmounting or hiding page
+  useEffect(() => {
+    const handlePageHide = () => stopCamera();
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        stopCamera();
+      }
+    };
+
+    window.addEventListener("pagehide", handlePageHide);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    return () => {
+      window.removeEventListener("pagehide", handlePageHide);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      stopCamera();
+    };
+  }, [stopCamera]);
+
+  // Ensure camera is stopped whenever leaving SCAN step
+  useEffect(() => {
+    if (step !== "SCAN") {
+      stopCamera();
+    }
+  }, [step, stopCamera]);
 
   // Handle Fallback Manual Token submission
   const handleManualSubmit = async (e: React.FormEvent) => {
@@ -268,11 +522,35 @@ export default function VoucherRedemption() {
     await validateQrToken(manualCode.trim());
   };
 
+  // Live 1-second expiry countdown while in OTP_INPUT step
+  useEffect(() => {
+    if (step !== "OTP_INPUT" || !otpExpiresAt) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [step, otpExpiresAt]);
+
+  const otpExpiryMs = otpExpiresAt ? Date.parse(otpExpiresAt) : NaN;
+  const otpRemainingSeconds = Number.isFinite(otpExpiryMs)
+    ? Math.max(0, Math.ceil((otpExpiryMs - nowMs) / 1000))
+    : null;
+  const isOtpExpired = otpRemainingSeconds !== null && otpRemainingSeconds <= 0;
+
   // Step 2: Redeem with Customer OTP
   const handleRedeem = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!otp.trim()) {
-      setError("Please enter the OTP provided by the customer.");
+    if (!canRedeem || step === "REDEEMING") return;
+
+    const cleanOtp = otp.trim();
+    if (!/^\d{6}$/.test(cleanOtp)) {
+      setError("Please enter the exact 6-digit verification code provided by the customer.");
+      return;
+    }
+
+    if (isOtpExpired) {
+      setError("Verification code has expired. Cancel and ask the customer to generate a new QR code.");
       return;
     }
 
@@ -283,7 +561,7 @@ export default function VoucherRedemption() {
       const response = await voucherRedemptionAPI.redeem({
         customerVoucherId: customerVoucher?.id,
         qrData: scannedQr,
-        otp: otp.trim()
+        otp: cleanOtp
       });
 
       if (response && response.success === false) {
@@ -295,34 +573,42 @@ export default function VoucherRedemption() {
       setRedemptionTime(response.redeemedAt || new Date().toISOString());
       setStep("SUCCESS");
     } catch (err) {
-      setError(apiMessage(err, "Redemption failed. Verify OTP with customer and try again."));
+      setError(apiMessage(err, "Redemption failed. Verify code with customer and try again."));
       setStep("OTP_INPUT");
     }
   };
 
   // Reset all state for next customer
   const resetAll = () => {
+    stopCamera();
     isProcessingRef.current = false;
     setStep("SCAN");
     setError("");
-    setScannerInput("");
+    setCameraError("");
     setManualCode("");
     setScannedQr("");
     setVoucher(null);
     setCustomer(null);
     setCustomerVoucher(null);
+    setOtpDelivery(null);
     setOtp("");
+    setOtpExpiresAt(null);
     setRedemptionTime(null);
-    setTimeout(() => {
-      scannerInputRef.current?.focus();
-      setIsScannerFocused(true);
-    }, 50);
   };
 
-  const handleFocusScanner = () => {
-    scannerInputRef.current?.focus();
-    setIsScannerFocused(true);
-  };
+  if (!canRedeem) {
+    return (
+      <div className="premium-card p-8 text-center max-w-lg mx-auto space-y-3">
+        <ShieldAlert size={36} className="mx-auto text-accent-red" />
+        <h1 className="font-display text-xl font-semibold">Access Restricted</h1>
+        <p className="text-sm text-text-secondary">
+          Your account does not have voucher redemption permission (`VOUCHER_REDEEM`). Contact an administrator.
+        </p>
+      </div>
+    );
+  }
+
+  const maskedEnding = getLastFourDigits(otpDelivery?.maskedPhone);
 
   return (
     <div className="space-y-6">
@@ -334,7 +620,7 @@ export default function VoucherRedemption() {
           </p>
           <h1 className="page-title">Voucher Redemption</h1>
           <p className="mt-2 muted">
-            Scan customer QR code using the USB scanner and verify the one-time password (OTP) to redeem.
+            Scan the customer voucher QR code with your camera and verify the WhatsApp OTP to redeem.
           </p>
         </div>
 
@@ -381,92 +667,114 @@ export default function VoucherRedemption() {
         </div>
       </div>
 
-      {/* Step 1: USB Barcode / QR Scanner */}
+      {/* Step 1: Camera QR Scanner */}
       {step === "SCAN" && (
         <div className="grid gap-6 lg:grid-cols-2">
-          {/* Primary: USB Barcode/QR Scanner */}
-          <div
-            className={`premium-card p-6 flex flex-col justify-between cursor-text transition-all ${
-              isScannerFocused ? "border-accent-gold/50 shadow-lg shadow-accent-gold/5" : ""
-            }`}
-            onClick={handleFocusScanner}
-          >
+          {/* Primary: Camera QR Scanner */}
+          <div className="premium-card p-6 flex flex-col justify-between space-y-5">
             <div>
               <div className="flex items-center justify-between mb-4">
                 <div className="flex items-center gap-3">
                   <div className="rounded-xl border border-accent-gold/30 bg-accent-gold/10 p-3 text-accent-gold">
-                    <ScanLine size={24} />
+                    <Camera size={24} />
                   </div>
                   <div>
-                    <h2 className="font-display text-xl font-semibold">USB QR Scanner</h2>
+                    <h2 className="font-display text-xl font-semibold">Camera QR Scanner</h2>
                     <p className="text-xs text-text-secondary">
-                      Point USB reader at customer QR code to scan
+                      Scan the voucher QR shown on the customer's app
                     </p>
                   </div>
                 </div>
 
-                {/* Status: Ready to Scan */}
-                <span className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium bg-accent-green/15 text-accent-green border border-accent-green/30">
-                  <span className="h-2 w-2 rounded-full bg-accent-green animate-pulse" />
-                  Ready to scan
+                <span
+                  className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium border ${
+                    cameraStatus === "ACTIVE"
+                      ? "bg-accent-green/15 text-accent-green border-accent-green/30"
+                      : cameraStatus === "ERROR"
+                      ? "bg-accent-red/15 text-accent-red border-accent-red/30"
+                      : "bg-surface text-text-secondary border-border"
+                  }`}
+                >
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      cameraStatus === "ACTIVE"
+                        ? "bg-accent-green animate-pulse"
+                        : cameraStatus === "ERROR"
+                        ? "bg-accent-red"
+                        : "bg-text-secondary"
+                    }`}
+                  />
+                  {cameraStatus === "ACTIVE"
+                    ? "Camera Live"
+                    : cameraStatus === "STARTING"
+                    ? "Starting…"
+                    : cameraStatus === "ERROR"
+                    ? "Unavailable"
+                    : "Standby"}
                 </span>
               </div>
 
-              <div className="rounded-input border border-border bg-background p-5 mb-5 space-y-3">
-                <div className="flex items-center justify-between text-xs text-text-secondary">
-                  <span className="font-medium flex items-center gap-1.5 text-text-primary">
-                    <Usb size={14} className="text-accent-gold" />
-                    USB Scanner Input Field
-                  </span>
-                  <span
-                    className={`font-mono text-[11px] ${
-                      isScannerFocused ? "text-accent-green" : "text-accent-gold"
-                    }`}
-                  >
-                    {isScannerFocused ? "● Scanner Active & Focused" : "○ Click to Focus"}
-                  </span>
+              {cameraError && (
+                <div className="mb-4 rounded-input border border-accent-red/30 bg-accent-red/10 p-3.5 text-xs text-accent-red flex items-start gap-2.5">
+                  <VideoOff size={16} className="shrink-0 mt-0.5" />
+                  <span>{cameraError}</span>
                 </div>
+              )}
 
-                <form onSubmit={handleScannerSubmit} className="space-y-3">
-                  <div className="relative">
-                    <input
-                      ref={scannerInputRef}
-                      type="text"
-                      autoFocus
-                      autoComplete="off"
-                      spellCheck={false}
-                      placeholder="Waiting for USB scanner input..."
-                      value={scannerInput}
-                      onChange={(e) => setScannerInput(e.target.value)}
-                      onKeyDown={handleScannerKeyDown}
-                      onFocus={() => setIsScannerFocused(true)}
-                      onBlur={() => setIsScannerFocused(false)}
-                      className="premium-input font-mono text-base py-3.5 px-4 pr-12 w-full focus:ring-2 focus:ring-accent-gold/20"
+              {/* Camera Preview Box */}
+              <div className="relative overflow-hidden rounded-input border border-border bg-background aspect-video flex items-center justify-center">
+                {cameraStatus === "ACTIVE" || cameraStatus === "STARTING" ? (
+                  <>
+                    <video
+                      ref={videoRef}
+                      playsInline
+                      muted
+                      autoPlay
+                      className="h-full w-full object-cover"
                     />
-                    <div className="absolute right-3.5 top-1/2 -translate-y-1/2 text-text-secondary pointer-events-none">
-                      <Barcode size={22} />
+                    {/* Viewfinder Frame */}
+                    <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                      <div className="h-44 w-44 rounded-2xl border-2 border-accent-gold/70 shadow-[0_0_0_9999px_rgba(0,0,0,0.45)]" />
+                    </div>
+                  </>
+                ) : (
+                  <div className="p-6 text-center space-y-3">
+                    <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full border border-border bg-surface text-accent-gold/70">
+                      <QrCode size={24} />
+                    </div>
+                    <div>
+                      <p className="text-sm font-medium text-text-primary">Camera is off</p>
+                      <p className="text-xs text-text-secondary mt-1 max-w-xs mx-auto">
+                        Click "Scan using Camera" below when the customer is ready to show their voucher QR code.
+                      </p>
                     </div>
                   </div>
+                )}
 
-                  <p className="text-xs text-text-secondary">
-                    The USB scanner automatically transmits the decoded QR token followed by an Enter keystroke.
-                  </p>
-                </form>
+                <canvas ref={canvasRef} className="hidden" />
               </div>
             </div>
 
-            <div className="flex items-center justify-between border-t border-border pt-4">
-              <span className="text-xs text-text-secondary">
-                Using a physical USB barcode / QR scanner device
-              </span>
-              <button
-                type="button"
-                onClick={handleFocusScanner}
-                className="text-xs font-medium text-accent-gold hover:underline flex items-center gap-1"
-              >
-                <ScanLine size={13} />
-                Focus Scanner
-              </button>
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4">
+              {cameraStatus === "ACTIVE" || cameraStatus === "STARTING" ? (
+                <button
+                  type="button"
+                  onClick={stopCamera}
+                  className="danger-button w-full"
+                >
+                  <CameraOff size={16} />
+                  Stop Camera
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void startCamera()}
+                  className="gold-button w-full"
+                >
+                  <Camera size={16} />
+                  Scan using Camera
+                </button>
+              )}
             </div>
           </div>
 
@@ -480,7 +788,7 @@ export default function VoucherRedemption() {
                 <div>
                   <h2 className="font-display text-xl font-semibold">Manual Token Entry</h2>
                   <p className="text-xs text-text-secondary">
-                    Fallback option if USB scanner is not available
+                    Fallback option if camera is unavailable
                   </p>
                 </div>
               </div>
@@ -514,7 +822,7 @@ export default function VoucherRedemption() {
             <div className="rounded-input border border-border bg-background p-4 mt-6">
               <p className="font-mono text-xs uppercase text-accent-gold mb-1">Security Rule</p>
               <p className="text-xs text-text-secondary leading-relaxed">
-                Voucher redemption requires customer QR verification followed by a one-time password (OTP) sent directly to the customer's registered device.
+                Voucher redemption requires customer QR verification followed by a one-time password (OTP) sent to the customer's registered WhatsApp number.
               </p>
             </div>
           </div>
@@ -582,7 +890,9 @@ export default function VoucherRedemption() {
                 </div>
                 <div className="rounded-input bg-background p-3">
                   <p className="font-medium text-sm text-text-primary">{customer.name}</p>
-                  <p className="font-mono text-xs text-text-secondary mt-0.5">{customer.phone}</p>
+                  <p className="font-mono text-xs text-text-secondary mt-0.5">
+                    {otpDelivery?.maskedPhone || customer.phone}
+                  </p>
                 </div>
               </div>
             )}
@@ -598,36 +908,71 @@ export default function VoucherRedemption() {
                 <div>
                   <h2 className="font-display text-xl font-semibold">Customer OTP</h2>
                   <p className="text-xs text-text-secondary">
-                    Customer received a 6-digit OTP upon scanning their QR code.
+                    Verify the 6-digit code sent to the customer
                   </p>
                 </div>
               </div>
 
+              {/* WhatsApp Delivery Confirmation Banner */}
+              {otpDelivery?.status === "SENT" ? (
+                <div className="mb-4 rounded-input border border-accent-green/30 bg-accent-green/10 p-3 text-xs text-accent-green flex items-center gap-2.5">
+                  <MessageCircle size={16} className="shrink-0" />
+                  <span>
+                    OTP sent to WhatsApp number ending in{" "}
+                    <strong className="font-mono">{maskedEnding || "XXXX"}</strong>.
+                  </span>
+                </div>
+              ) : otpDelivery?.status === "DISABLED" ? (
+                <div className="mb-4 rounded-input border border-accent-gold/30 bg-accent-gold/10 p-3 text-xs text-accent-gold">
+                  {otpDelivery.message || "QR verified. WhatsApp OTP delivery is currently disabled on the server."}
+                </div>
+              ) : null}
+
               <form onSubmit={(e) => void handleRedeem(e)} className="space-y-4">
                 <div>
-                  <label className="block text-xs uppercase tracking-wider text-text-secondary mb-2">
-                    Enter OTP Code
-                  </label>
+                  <div className="mb-2 flex items-center justify-between">
+                    <label className="block text-xs uppercase tracking-wider text-text-secondary">
+                      Enter 6-Digit Verification Code
+                    </label>
+                    {otpRemainingSeconds !== null && (
+                      <span
+                        className={`font-mono text-xs ${
+                          isOtpExpired ? "text-accent-red font-semibold" : "text-accent-gold"
+                        }`}
+                      >
+                        {isOtpExpired
+                          ? "Expired"
+                          : `Expires in ${Math.floor(otpRemainingSeconds / 60)}:${String(
+                              otpRemainingSeconds % 60
+                            ).padStart(2, "0")}`}
+                      </span>
+                    )}
+                  </div>
                   <input
                     type="text"
                     inputMode="numeric"
+                    pattern="\d{6}"
+                    minLength={6}
                     maxLength={6}
+                    autoComplete="one-time-code"
                     autoFocus
                     required
-                    placeholder="e.g. 492815"
+                    placeholder="000000"
                     value={otp}
-                    onChange={(e) => setOtp(e.target.value.replace(/\D/g, ""))}
-                    disabled={step === "REDEEMING"}
+                    onChange={(e) => setOtp(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                    disabled={step === "REDEEMING" || isOtpExpired}
                     className="premium-input font-mono text-2xl tracking-[0.5em] text-center"
                   />
                   <p className="text-xs text-text-secondary mt-2 text-center">
-                    Ask the customer for the verification code shown on their screen.
+                    {isOtpExpired
+                      ? "Code expired. Click Cancel & Rescan and ask the customer to generate a new QR."
+                      : "Ask the customer for the 6-digit verification code displayed in their app."}
                   </p>
                 </div>
 
                 <button
                   type="submit"
-                  disabled={otp.length < 4 || step === "REDEEMING"}
+                  disabled={!/^\d{6}$/.test(otp) || isOtpExpired || step === "REDEEMING"}
                   className="gold-button w-full"
                 >
                   {step === "REDEEMING" ? (

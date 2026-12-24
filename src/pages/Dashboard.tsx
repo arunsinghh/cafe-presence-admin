@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   ArrowUpRight,
@@ -21,6 +21,8 @@ import {
 import { useNavigate } from "react-router-dom";
 
 import api, { apiMessage, unwrapData } from "../services/api";
+import { useAuthStore } from "../store/auth.store";
+import { hasPermission } from "../lib/permissions";
 import type { AuditLog, Customer, Device, PresenceLog } from "../types";
 import { formatDate } from "../lib/format";
 
@@ -39,21 +41,41 @@ interface DashboardCache {
 
 let dashboardCache: DashboardCache | null = null;
 
+export const invalidateDashboardCache = () => {
+  dashboardCache = null;
+};
+
+const weekdayFormatter = new Intl.DateTimeFormat("en-IN", { weekday: "short" });
+
 export default function Dashboard() {
   const [customers, setCustomers] = useState<Customer[]>(() => dashboardCache?.customers ?? []);
   const [totalCustomers, setTotalCustomers] = useState<number>(() => dashboardCache?.totalCustomers ?? 0);
   const [devices, setDevices] = useState<Device[]>(() => dashboardCache?.devices ?? []);
   const [logs, setLogs] = useState<PresenceLog[]>(() => dashboardCache?.logs ?? []);
   const [audits, setAudits] = useState<AuditLog[]>(() => dashboardCache?.audits ?? []);
-  const [loading, setLoading] = useState(() => !dashboardCache || Date.now() - dashboardCache.cachedAt > 30000);
+  const [loading, setLoading] = useState(() => !dashboardCache);
   const [error, setError] = useState("");
 
+  const me = useAuthStore((state) => state.employee);
+  const canViewCustomers = hasPermission(me, ["CUSTOMER_VIEW", "CUSTOMER_MANAGE"]);
+  const canViewPresence = hasPermission(me, ["PRESENCE_VIEW", "PRESENCE_MANAGE"]);
+  const canViewAudits = hasPermission(me, ["AUDIT_LOG_VIEW"]);
+  const canRedeem = hasPermission(me, ["VOUCHER_REDEEM"]);
+
   const navigate = useNavigate();
+  const abortRef = useRef<AbortController | null>(null);
 
   const load = useCallback(async (force = false) => {
-    if (!force && dashboardCache && Date.now() - dashboardCache.cachedAt < 30000) {
+    if (!force && dashboardCache && Date.now() - dashboardCache.cachedAt < 5000) {
+      setLoading(false);
       return;
     }
+    if (abortRef.current) {
+      abortRef.current.abort();
+    }
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     if (!dashboardCache) {
       setLoading(true);
     }
@@ -61,15 +83,32 @@ export default function Dashboard() {
 
     try {
       const [customerRes, presenceRes, auditRes, pendingDeviceRes] = await Promise.allSettled([
-        api.get("/customers?limit=100"),
-        api.get("/presence/logs?limit=100"),
-        api.get("/employees/audit-logs?limit=10"),
-        api.get("/devices/pending")
+        canViewCustomers
+          ? api.get("/customers?limit=100", { signal: controller.signal })
+          : Promise.resolve(null),
+        canViewPresence
+          ? api.get("/presence/logs?limit=100", { signal: controller.signal })
+          : Promise.resolve(null),
+        canViewAudits
+          ? api.get("/employees/audit-logs?limit=10", { signal: controller.signal })
+          : Promise.resolve(null),
+        canViewCustomers
+          ? api.get("/devices/pending", { signal: controller.signal })
+          : Promise.resolve(null)
       ]);
+
+      if (controller.signal.aborted) return;
+
+      const allCanceled = [customerRes, presenceRes, auditRes, pendingDeviceRes].every(
+        (r) =>
+          r.status === "rejected" &&
+          (r.reason?.name === "CanceledError" || r.reason?.code === "ERR_CANCELED")
+      );
+      if (allCanceled) return;
 
       let customerData: Customer[] = [];
       let totalCount = 0;
-      if (customerRes.status === "fulfilled") {
+      if (customerRes.status === "fulfilled" && customerRes.value) {
         const rawCust = customerRes.value?.data;
         const custRes = unwrapData<{ customers?: Customer[]; pagination?: { total?: number } } | Customer[]>(customerRes.value);
         customerData = Array.isArray(custRes) ? custRes : (custRes?.customers ?? []);
@@ -77,19 +116,19 @@ export default function Dashboard() {
       }
 
       let presenceData: PresenceLog[] = [];
-      if (presenceRes.status === "fulfilled") {
+      if (presenceRes.status === "fulfilled" && presenceRes.value) {
         const presRes = unwrapData<{ logs?: PresenceLog[] } | PresenceLog[]>(presenceRes.value);
         presenceData = Array.isArray(presRes) ? presRes : (presRes?.logs ?? []);
       }
 
       let auditData: AuditLog[] = [];
-      if (auditRes.status === "fulfilled") {
+      if (auditRes.status === "fulfilled" && auditRes.value) {
         const audRes = unwrapData<{ logs?: AuditLog[] } | AuditLog[]>(auditRes.value);
         auditData = Array.isArray(audRes) ? audRes : (audRes?.logs ?? []);
       }
 
       let pendingDeviceData: Device[] = [];
-      if (pendingDeviceRes.status === "fulfilled") {
+      if (pendingDeviceRes.status === "fulfilled" && pendingDeviceRes.value) {
         const devRes = unwrapData<Device[]>(pendingDeviceRes.value);
         pendingDeviceData = Array.isArray(devRes) ? devRes : [];
       }
@@ -108,15 +147,23 @@ export default function Dashboard() {
         audits: auditData,
         cachedAt: Date.now()
       };
-    } catch (requestError) {
+    } catch (requestError: any) {
+      if (requestError?.name === "CanceledError" || requestError?.code === "ERR_CANCELED") {
+        return;
+      }
       setError(apiMessage(requestError));
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) {
+        setLoading(false);
+      }
     }
-  }, []);
+  }, [canViewCustomers, canViewPresence, canViewAudits]);
 
   useEffect(() => {
     void load();
+    return () => {
+      abortRef.current?.abort();
+    };
   }, [load]);
 
   const todayStart = useMemo(() => {
@@ -125,15 +172,21 @@ export default function Dashboard() {
     return date;
   }, []);
 
-  const todayLogs = useMemo(() => {
-    return logs.filter((log) => new Date(log.timestamp) >= todayStart);
+  const todayLogsCount = useMemo(() => {
+    const startMs = todayStart.getTime();
+    let count = 0;
+    for (const log of logs) {
+      if (new Date(log.timestamp).getTime() >= startMs) count++;
+    }
+    return count;
   }, [logs, todayStart]);
 
   const pendingApprovals = useMemo(() => {
-    return (
-      customers.filter((c) => c.status === "PENDING").length +
-      devices.length
-    );
+    let pendingCustomers = 0;
+    for (const c of customers) {
+      if (c.status === "PENDING") pendingCustomers++;
+    }
+    return pendingCustomers + devices.length;
   }, [customers, devices]);
 
   const activeDevicesCount = useMemo(() => {
@@ -145,18 +198,21 @@ export default function Dashboard() {
   }, [customers, devices]);
 
   const chart = useMemo(() => {
+    const countsByDay = new Map<string, number>();
+    for (const log of logs) {
+      const key = new Date(log.timestamp).toDateString();
+      countsByDay.set(key, (countsByDay.get(key) ?? 0) + 1);
+    }
+
     return Array.from({ length: 7 }, (_, index) => {
       const date = new Date();
       date.setHours(0, 0, 0, 0);
       date.setDate(date.getDate() - (6 - index));
-
-      const count = logs.filter(
-        (log) => new Date(log.timestamp).toDateString() === date.toDateString()
-      ).length;
+      const key = date.toDateString();
 
       return {
-        day: date.toLocaleDateString("en-IN", { weekday: "short" }),
-        count
+        day: weekdayFormatter.format(date),
+        count: countsByDay.get(key) ?? 0
       };
     });
   }, [logs]);
@@ -182,11 +238,11 @@ export default function Dashboard() {
     },
     {
       label: "Today's Verifications",
-      value: todayLogs.length,
+      value: todayLogsCount,
       icon: CheckCircle2,
       note: "Presence events"
     }
-  ], [totalCustomers, customers.length, activeDevicesCount, pendingApprovals, todayLogs.length]);
+  ], [totalCustomers, customers.length, activeDevicesCount, pendingApprovals, todayLogsCount]);
 
   if (loading) {
     return <Loading label="Loading command center" />;
@@ -195,16 +251,26 @@ export default function Dashboard() {
   return (
     <div className="space-y-6">
       <div className="flex flex-col justify-between gap-4 md:flex-row md:items-end">
-        <div>
-          <p className="mb-1 font-mono text-[10px] uppercase tracking-[0.3em] text-accent-gold">
-            Operations / Overview
-          </p>
+        <div className="flex items-center gap-4">
+          <img
+            src="/brand/croto-wordmark.png"
+            alt="CROTO"
+            width={520}
+            height={271}
+            decoding="async"
+            className="hidden sm:block h-14 w-auto rounded-xl object-contain shrink-0"
+          />
+          <div>
+            <p className="mb-1 font-mono text-[10px] uppercase tracking-[0.3em] text-accent-gold">
+              CROTO · Operations / Overview
+            </p>
 
-          <h1 className="page-title">Command Center</h1>
+            <h1 className="page-title">Command Center</h1>
 
-          <p className="mt-2 muted">
-            A live view of the club's access and presence layer.
-          </p>
+            <p className="mt-2 muted">
+              A live view of CROTO&apos;s access and presence layer.
+            </p>
+          </div>
         </div>
 
         <div className="flex gap-2">
@@ -217,14 +283,16 @@ export default function Dashboard() {
             Refresh
           </button>
 
-          <button
-            type="button"
-            onClick={() => navigate("/redeem")}
-            className="gold-button"
-          >
-            <ScanLine size={16} />
-            Redeem Voucher
-          </button>
+          {canRedeem && (
+            <button
+              type="button"
+              onClick={() => navigate("/redeem")}
+              className="gold-button"
+            >
+              <ScanLine size={16} />
+              Redeem Voucher
+            </button>
+          )}
         </div>
       </div>
 

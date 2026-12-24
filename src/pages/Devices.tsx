@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { CheckCircle2, RefreshCw, Smartphone } from "lucide-react";
+import { CheckCircle2, ChevronLeft, ChevronRight, RefreshCw, Smartphone } from "lucide-react";
 
 import api, { apiMessage, unwrapData } from "../services/api";
+import { formatDateOnly } from "../lib/format";
+import { useAuthStore } from "../store/auth.store";
+import { hasPermission } from "../lib/permissions";
 import type { Customer, Device } from "../types";
 
 import StatusBadge from "../components/StatusBadge";
@@ -11,8 +14,13 @@ import EmptyState from "../components/EmptyState";
 import SearchInput from "../components/SearchInput";
 import ErrorBanner from "../components/ErrorBanner";
 
+const DEVICE_PAGE_SIZE = 25;
+
 export default function Devices() {
   const [rows, setRows] = useState<Array<Device & { customer?: Customer }>>([]);
+  const [totalDevices, setTotalDevices] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [page, setPage] = useState(0);
   const [initialLoading, setInitialLoading] = useState(true);
   const [searchLoading, setSearchLoading] = useState(false);
   const [error, setError] = useState("");
@@ -22,11 +30,14 @@ export default function Devices() {
   const [filter, setFilter] = useState("ALL");
   const [query, setQuery] = useState("");
 
+  const me = useAuthStore((state) => state.employee);
+  const canManageCustomers = hasPermission(me, ["CUSTOMER_MANAGE"]);
+
   const isInitialMount = useRef(true);
   const abortControllerRef = useRef<AbortController | null>(null);
   const searchReqIdRef = useRef(0);
 
-  const fetchDevices = useCallback(async (searchQuery: string, statusFilter: string) => {
+  const fetchDevices = useCallback(async (searchQuery: string, statusFilter: string, targetPage = 0) => {
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
     }
@@ -39,7 +50,8 @@ export default function Devices() {
 
     try {
       const params = new URLSearchParams();
-      params.set("limit", "100");
+      params.set("limit", String(DEVICE_PAGE_SIZE));
+      params.set("offset", String(targetPage * DEVICE_PAGE_SIZE));
       if (searchQuery.trim()) {
         params.set("search", searchQuery.trim());
       }
@@ -53,9 +65,14 @@ export default function Devices() {
 
       if (searchReqIdRef.current !== reqId) return;
 
-      const resData = unwrapData<{ devices?: Array<Device & { customer?: Customer }> } | Array<Device & { customer?: Customer }>>(response);
+      const rawData = response.data as { pagination?: { total?: number; hasMore?: boolean } };
+      const resData = unwrapData<{ devices?: Array<Device & { customer?: Customer }>; pagination?: { total?: number; hasMore?: boolean } } | Array<Device & { customer?: Customer }>>(response);
       const deviceList = Array.isArray(resData) ? resData : (resData?.devices ?? []);
+      const paginationInfo = !Array.isArray(resData) && resData?.pagination ? resData.pagination : rawData?.pagination;
+
       setRows(deviceList);
+      setTotalDevices(paginationInfo?.total ?? deviceList.length);
+      setHasMore(Boolean(paginationInfo?.hasMore));
     } catch (requestError: any) {
       if (requestError?.name === "CanceledError" || requestError?.code === "ERR_CANCELED") {
         return;
@@ -100,6 +117,8 @@ export default function Devices() {
 
         if (searchReqIdRef.current === reqId) {
           setRows(deviceList);
+          setTotalDevices(deviceList.length);
+          setHasMore(false);
         }
       } catch {
         if (searchReqIdRef.current === reqId) {
@@ -115,20 +134,27 @@ export default function Devices() {
   }, []);
 
   useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
     if (isInitialMount.current) {
       isInitialMount.current = false;
-      void fetchDevices("", "ALL");
+      void fetchDevices("", "ALL", 0);
       return;
     }
 
     const timer = setTimeout(() => {
-      void fetchDevices(query, filter);
-    }, 300);
+      void fetchDevices(query, filter, page);
+    }, query ? 300 : 0);
 
     return () => clearTimeout(timer);
-  }, [query, filter, fetchDevices]);
+  }, [query, filter, page, fetchDevices]);
 
   const action = async (device: Device) => {
+    if (!canManageCustomers) return;
     setBusy(true);
     setError("");
 
@@ -142,7 +168,7 @@ export default function Devices() {
           : "Device revoked successfully."
       );
       setTimeout(() => setSuccessMessage(""), 4000);
-      await fetchDevices(query, filter);
+      await fetchDevices(query, filter, page);
     } catch (requestError) {
       setError(apiMessage(requestError));
     } finally {
@@ -151,7 +177,7 @@ export default function Devices() {
   };
 
   const handleReplace = async () => {
-    if (!confirmReplace) return;
+    if (!confirmReplace || !canManageCustomers) return;
 
     setBusy(true);
     setError("");
@@ -161,7 +187,7 @@ export default function Devices() {
       setConfirmReplace(null);
       setSuccessMessage("Active device revoked for replacement. Member may register a new device on next login.");
       setTimeout(() => setSuccessMessage(""), 4000);
-      await fetchDevices(query, filter);
+      await fetchDevices(query, filter, page);
     } catch (requestError) {
       setError(apiMessage(requestError, "Failed to replace device"));
     } finally {
@@ -190,7 +216,7 @@ export default function Devices() {
 
         <button
           type="button"
-          onClick={() => void fetchDevices(query, filter)}
+          onClick={() => void fetchDevices(query, filter, page)}
           className="ghost-button"
         >
           <RefreshCw size={16} />
@@ -214,7 +240,10 @@ export default function Devices() {
             <SearchInput
               placeholder="Search by customer name, phone, or device ID…"
               value={query}
-              onChangeValue={setQuery}
+              onChangeValue={(val) => {
+                setQuery(val);
+                setPage(0);
+              }}
               loading={searchLoading}
             />
           </div>
@@ -224,7 +253,10 @@ export default function Devices() {
               <button
                 type="button"
                 key={value}
-                onClick={() => setFilter(value)}
+                onClick={() => {
+                  setFilter(value);
+                  setPage(0);
+                }}
                 className={`whitespace-nowrap rounded-badge px-3 py-1.5 text-xs font-semibold uppercase tracking-wide transition ${
                   filter === value
                     ? "bg-accent-gold text-background"
@@ -294,11 +326,11 @@ export default function Devices() {
                   </td>
 
                   <td className="px-4 py-3 font-mono text-xs text-text-secondary">
-                    {device.createdAt ? new Date(device.createdAt).toLocaleDateString("en-IN") : "—"}
+                    {formatDateOnly(device.createdAt)}
                   </td>
 
                   <td className="px-4 py-3">
-                    {device.status === "PENDING" && (
+                    {canManageCustomers && device.status === "PENDING" && (
                       <button
                         type="button"
                         disabled={busy}
@@ -309,7 +341,7 @@ export default function Devices() {
                       </button>
                     )}
 
-                    {device.status === "ACTIVE" && (
+                    {canManageCustomers && device.status === "ACTIVE" && (
                       <div className="flex items-center gap-2">
                         <button
                           type="button"
@@ -330,7 +362,7 @@ export default function Devices() {
                       </div>
                     )}
 
-                    {device.status !== "PENDING" && device.status !== "ACTIVE" && (
+                    {(!canManageCustomers || (device.status !== "PENDING" && device.status !== "ACTIVE")) && (
                       <span className="text-xs text-text-secondary">—</span>
                     )}
                   </td>
@@ -352,6 +384,36 @@ export default function Devices() {
             </div>
           )}
         </div>
+
+        {(page > 0 || hasMore) && (
+          <div className="flex items-center justify-between border-t border-border bg-background/40 px-4 py-3 text-xs">
+            <span className="font-mono text-text-secondary">
+              {totalDevices > 0
+                ? `${page * DEVICE_PAGE_SIZE + 1}–${Math.min((page + 1) * DEVICE_PAGE_SIZE, totalDevices)} of ${totalDevices}`
+                : "0 devices"}
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={page === 0 || searchLoading}
+                onClick={() => setPage((p) => Math.max(0, p - 1))}
+                className="ghost-button py-1 px-2.5 text-xs disabled:opacity-30"
+              >
+                <ChevronLeft size={14} />
+                Previous
+              </button>
+              <button
+                type="button"
+                disabled={!hasMore || searchLoading}
+                onClick={() => setPage((p) => p + 1)}
+                className="ghost-button py-1 px-2.5 text-xs disabled:opacity-30"
+              >
+                Next
+                <ChevronRight size={14} />
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Device Replacement Confirmation Modal */}

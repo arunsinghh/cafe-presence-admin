@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Ban,
+  Bell,
   CheckCircle2,
+  ChevronLeft,
   ChevronRight,
   Clock,
   MapPin,
   RefreshCw,
+  Send,
   ShieldAlert,
   ShieldCheck,
   Smartphone,
@@ -16,7 +19,8 @@ import {
   X
 } from "lucide-react";
 
-import api, { apiMessage, customerAPI, unwrapData } from "../services/api";
+import api, { apiMessage, customerAPI, notificationAPI, unwrapData } from "../services/api";
+import { invalidateDashboardCache } from "./Dashboard";
 import type { Customer, CustomerStatus, CustomerVoucher, Device, PresenceLog, Voucher } from "../types";
 import { useAuthStore } from "../store/auth.store";
 import { hasPermission } from "../lib/permissions";
@@ -29,10 +33,15 @@ import EmptyState from "../components/EmptyState";
 import SearchInput from "../components/SearchInput";
 import ErrorBanner from "../components/ErrorBanner";
 
-import { formatDate, initials, money } from "../lib/format";
+import { formatDate, initials, money, resolveImageUrl } from "../lib/format";
+
+const PAGE_SIZE = 25;
 
 export default function Customers() {
   const [customers, setCustomers] = useState<Customer[]>([]);
+  const [totalCustomers, setTotalCustomers] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [page, setPage] = useState(0);
   const [selected, setSelected] = useState<Customer | null>(null);
   const [devices, setDevices] = useState<Device[]>([]);
   const [history, setHistory] = useState<PresenceLog[]>([]);
@@ -53,14 +62,27 @@ export default function Customers() {
   const [selectedCustomerIds, setSelectedCustomerIds] = useState<number[]>([]);
   const [bulkModalOpen, setBulkModalOpen] = useState(false);
   const [activeVouchers, setActiveVouchers] = useState<Voucher[]>([]);
+  const activeVouchersFetchedAtRef = useRef(0);
   const [bulkVoucherId, setBulkVoucherId] = useState<number | "">("");
 
   // Single customer issue voucher state
   const [singleIssueModalOpen, setSingleIssueModalOpen] = useState(false);
   const [singleVoucherId, setSingleVoucherId] = useState<number | "">("");
 
+  // Single customer notification state
+  const [notifyModalOpen, setNotifyModalOpen] = useState(false);
+  const [notifySubmitting, setNotifySubmitting] = useState(false);
+  const [notifyError, setNotifyError] = useState("");
+  const [notifyWarning, setNotifyWarning] = useState("");
+  const [notifyForm, setNotifyForm] = useState({
+    title: "",
+    message: "",
+    type: "GENERAL"
+  });
+
   const me = useAuthStore((state) => state.employee);
   const canManageCustomers = hasPermission(me, ["CUSTOMER_MANAGE"]);
+  const canManageVouchers = hasPermission(me, ["VOUCHER_MANAGE"]);
 
   // Registration state
   const [registerModalOpen, setRegisterModalOpen] = useState(false);
@@ -117,7 +139,7 @@ export default function Customers() {
     return s === "ACTIVE" ? "APPROVED" : s;
   };
 
-  const fetchCustomers = useCallback(async (searchQuery: string, statusFilter: string) => {
+  const fetchCustomers = useCallback(async (searchQuery: string, statusFilter: string, targetPage = 0) => {
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
     }
@@ -130,7 +152,8 @@ export default function Customers() {
 
     try {
       const params = new URLSearchParams();
-      params.set("limit", "100");
+      params.set("limit", String(PAGE_SIZE));
+      params.set("offset", String(targetPage * PAGE_SIZE));
       if (searchQuery.trim()) {
         params.set("search", searchQuery.trim());
       }
@@ -144,9 +167,14 @@ export default function Customers() {
 
       if (searchReqIdRef.current !== reqId) return;
 
-      const resData = unwrapData<{ customers?: Customer[] } | Customer[]>(response);
+      const rawData = response.data as { pagination?: { total?: number; hasMore?: boolean } };
+      const resData = unwrapData<{ customers?: Customer[]; pagination?: { total?: number; hasMore?: boolean } } | Customer[]>(response);
       const customerList = Array.isArray(resData) ? resData : (resData?.customers ?? []);
+      const paginationInfo = !Array.isArray(resData) && resData?.pagination ? resData.pagination : rawData?.pagination;
+
       setCustomers(customerList);
+      setTotalCustomers(paginationInfo?.total ?? customerList.length);
+      setHasMore(Boolean(paginationInfo?.hasMore));
     } catch (requestError: any) {
       if (requestError?.name === "CanceledError" || requestError?.code === "ERR_CANCELED") {
         return;
@@ -162,23 +190,32 @@ export default function Customers() {
     }
   }, []);
 
+  // Cleanup active requests on unmount
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+      detailsAbortRef.current?.abort();
+    };
+  }, []);
+
+  // Immediately fetch when status filter or page changes; debounce search query
   useEffect(() => {
     if (isInitialMount.current) {
       isInitialMount.current = false;
-      void fetchCustomers("", "ALL");
+      void fetchCustomers("", "ALL", 0);
       return;
     }
 
     const timer = setTimeout(() => {
-      void fetchCustomers(query, filter);
-    }, 300);
+      void fetchCustomers(query, filter, page);
+    }, query ? 300 : 0);
 
     return () => clearTimeout(timer);
-  }, [query, filter, fetchCustomers]);
+  }, [query, filter, page, fetchCustomers]);
 
   const load = useCallback(() => {
-    return fetchCustomers(query, filter);
-  }, [fetchCustomers, query, filter]);
+    return fetchCustomers(query, filter, page);
+  }, [fetchCustomers, query, filter, page]);
 
   const loadCustomerDetails = useCallback(async (customerId: number, forceRefresh = false) => {
     activeCustomerIdRef.current = customerId;
@@ -281,21 +318,30 @@ export default function Customers() {
     void loadCustomerDetails(selected.id);
   }, [selected?.id, loadCustomerDetails]);
 
-  // Load available active vouchers for issuing
-  const loadActiveVouchers = useCallback(async () => {
+  // Load available active vouchers for issuing (cached for 60s to open modals instantaneously)
+  const loadActiveVouchers = useCallback(async (force = false) => {
+    if (
+      !force &&
+      activeVouchers.length > 0 &&
+      Date.now() - activeVouchersFetchedAtRef.current < 60000
+    ) {
+      return activeVouchers;
+    }
     try {
-      const response = await api.get("/vouchers?limit=100");
+      const response = await api.get("/vouchers?status=ACTIVE&limit=100");
       const resData = unwrapData<{ vouchers?: Voucher[] } | Voucher[]>(response);
       const allVouchers = Array.isArray(resData) ? resData : (resData?.vouchers ?? []);
       const active = allVouchers.filter((v) => v.status === "ACTIVE");
       setActiveVouchers(active);
+      activeVouchersFetchedAtRef.current = Date.now();
       return active;
     } catch {
-      return [];
+      return activeVouchers;
     }
-  }, []);
+  }, [activeVouchers]);
 
   const openSingleIssueModal = async () => {
+    if (!canManageVouchers) return;
     setError("");
     const vList = await loadActiveVouchers();
     if (vList.length > 0) {
@@ -308,7 +354,7 @@ export default function Customers() {
 
   const handleSingleIssue = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selected || !singleVoucherId) return;
+    if (!selected || !singleVoucherId || !canManageVouchers) return;
 
     setBusy(true);
     setError("");
@@ -328,10 +374,10 @@ export default function Customers() {
       setSuccessMessage(`Voucher issued successfully to ${selected.name}!`);
       setTimeout(() => setSuccessMessage(""), 4000);
 
-      // Refresh customer profile from the authoritative backend
+      // Refresh customer profile from the authoritative backend without full directory reload
       invalidateCustomerCache(selected.id);
+      invalidateDashboardCache();
       await loadCustomerDetails(selected.id, true);
-      void load();
     } catch (requestError) {
       setError(apiMessage(requestError, "Failed to issue voucher"));
     } finally {
@@ -340,7 +386,7 @@ export default function Customers() {
   };
 
   const openBulkModal = async () => {
-    if (selectedCustomerIds.length === 0) return;
+    if (selectedCustomerIds.length === 0 || !canManageVouchers) return;
     setError("");
     const vList = await loadActiveVouchers();
     if (vList.length > 0) {
@@ -353,7 +399,7 @@ export default function Customers() {
 
   const handleBulkIssue = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!bulkVoucherId || selectedCustomerIds.length === 0) return;
+    if (!bulkVoucherId || selectedCustomerIds.length === 0 || !canManageVouchers) return;
 
     setBusy(true);
     setError("");
@@ -375,11 +421,11 @@ export default function Customers() {
       setTimeout(() => setSuccessMessage(""), 5000);
 
       invalidateCustomerCache();
-      // Refresh current customer if selected and reload list
+      invalidateDashboardCache();
+      // Refresh current customer if selected
       if (selected) {
         await loadCustomerDetails(selected.id, true);
       }
-      void load();
     } catch (requestError) {
       setError(apiMessage(requestError, "Bulk voucher issue failed"));
     } finally {
@@ -420,6 +466,7 @@ export default function Customers() {
 
   const handleRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canManageCustomers) return;
     setRegisterFormError("");
 
     const errors = validateRegisterForm();
@@ -451,10 +498,25 @@ export default function Customers() {
       setSuccessMessage(`Customer "${newCustomer.name}" registered successfully!`);
       setTimeout(() => setSuccessMessage(""), 4000);
 
-      // Cleanly refresh customer directory without reloading the page
-      await fetchCustomers(query, filter);
+      invalidateDashboardCache();
 
+      // Targeted update: insert registered customer directly without re-fetching full directory
       if (newCustomer?.id) {
+        const matchesStatus =
+          filter === "ALL" || normalizeStatus(filter) === normalizeStatus(newCustomer.status);
+        const q = query.trim().toLowerCase();
+        const matchesSearch =
+          !q ||
+          [newCustomer.name, newCustomer.phone, newCustomer.email]
+            .filter(Boolean)
+            .join(" ")
+            .toLowerCase()
+            .includes(q);
+
+        if (matchesStatus && matchesSearch) {
+          setCustomers((prev) => [newCustomer, ...prev.filter((c) => c.id !== newCustomer.id)]);
+          setTotalCustomers((prev) => prev + 1);
+        }
         setSelected(newCustomer);
       }
     } catch (requestError: any) {
@@ -476,25 +538,8 @@ export default function Customers() {
     }
   };
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return customers.filter((customer) => {
-      const statusMatches =
-        filter === "ALL" ||
-        normalizeStatus(customer.status) === normalizeStatus(filter);
-
-      if (!statusMatches) return false;
-      if (!q) return true;
-
-      const phoneDigits = customer.phone ? customer.phone.replace(/\D/g, "") : "";
-      const searchText = [customer.name, customer.phone, phoneDigits, customer.email]
-        .filter(Boolean)
-        .join(" ")
-        .toLowerCase();
-
-      return searchText.includes(q);
-    });
-  }, [customers, filter, query]);
+  // Server handles search & status filtering cleanly; keep directory list reference-stable
+  const filtered = customers;
 
   // Keep selected customer synchronized with the current result set
   useEffect(() => {
@@ -503,16 +548,14 @@ export default function Customers() {
     } else {
       setSelected((curr) => {
         if (!curr) return filtered[0];
-        if (filtered.some((c) => c.id === curr.id)) {
-          return curr;
-        }
-        return filtered[0];
+        const updatedMatch = filtered.find((c) => c.id === curr.id);
+        return updatedMatch || filtered[0];
       });
     }
   }, [filtered]);
 
   const replaceDevice = async () => {
-    if (!replaceConfirm || !selected) return;
+    if (!replaceConfirm || !selected || !canManageCustomers) return;
 
     setBusy(true);
     setError("");
@@ -523,8 +566,8 @@ export default function Customers() {
       setSuccessMessage("Device replaced successfully. Customer can now register a new device.");
       setTimeout(() => setSuccessMessage(""), 4000);
       invalidateCustomerCache(selected.id);
+      invalidateDashboardCache();
       await loadCustomerDetails(selected.id, true);
-      void load();
     } catch (requestError) {
       setError(apiMessage(requestError, "Failed to replace device"));
     } finally {
@@ -557,7 +600,7 @@ export default function Customers() {
   };
 
   const approveDevice = async () => {
-    if (!confirm || !selected) return;
+    if (!confirm || !selected || !canManageCustomers) return;
 
     setBusy(true);
     setError("");
@@ -575,7 +618,7 @@ export default function Customers() {
   };
 
   const revokeDevice = async (deviceId: number) => {
-    if (!selected) return;
+    if (!selected || !canManageCustomers) return;
 
     setBusy(true);
     setError("");
@@ -592,7 +635,7 @@ export default function Customers() {
   };
 
   const approveCustomer = async () => {
-    if (!selected) return;
+    if (!selected || !canManageCustomers) return;
 
     setBusy(true);
     setError("");
@@ -600,7 +643,13 @@ export default function Customers() {
     try {
       await api.post(`/customers/${selected.id}/approve`);
       invalidateCustomerCache(selected.id);
-      await load();
+      invalidateDashboardCache();
+      setCustomers((prev) =>
+        filter === "PENDING"
+          ? prev.filter((c) => c.id !== selected.id)
+          : prev.map((c) => (c.id === selected.id ? { ...c, status: "APPROVED" } : c))
+      );
+      setSelected((prev) => (prev ? { ...prev, status: "APPROVED" } : prev));
       await loadCustomerDetails(selected.id, true);
     } catch (requestError) {
       setError(apiMessage(requestError));
@@ -610,7 +659,7 @@ export default function Customers() {
   };
 
   const suspendCustomer = async () => {
-    if (!selected) return;
+    if (!selected || !canManageCustomers) return;
 
     setBusy(true);
     setError("");
@@ -618,12 +667,74 @@ export default function Customers() {
     try {
       await api.post(`/customers/${selected.id}/suspend`);
       invalidateCustomerCache(selected.id);
-      await load();
+      invalidateDashboardCache();
+      setCustomers((prev) =>
+        filter === "APPROVED"
+          ? prev.filter((c) => c.id !== selected.id)
+          : prev.map((c) => (c.id === selected.id ? { ...c, status: "SUSPENDED" } : c))
+      );
+      setSelected((prev) => (prev ? { ...prev, status: "SUSPENDED" } : prev));
       await loadCustomerDetails(selected.id, true);
     } catch (requestError) {
       setError(apiMessage(requestError));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const openNotifyModal = () => {
+    if (!selected || !canManageCustomers) return;
+    setNotifyError("");
+    setNotifyForm({ title: "", message: "", type: "GENERAL" });
+    setNotifyModalOpen(true);
+  };
+
+  const handleSendNotification = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selected || notifySubmitting) return;
+
+    const title = notifyForm.title.trim();
+    const message = notifyForm.message.trim();
+    if (!title) {
+      setNotifyError("Notification title is required.");
+      return;
+    }
+    if (!message) {
+      setNotifyError("Notification message is required.");
+      return;
+    }
+
+    setNotifySubmitting(true);
+    setNotifyError("");
+    setNotifyWarning("");
+
+    try {
+      const result = await notificationAPI.sendToCustomer(selected.id, {
+        title,
+        message,
+        type: notifyForm.type || "GENERAL"
+      });
+
+      setNotifyModalOpen(false);
+      setNotifyForm({ title: "", message: "", type: "GENERAL" });
+
+      if (result.delivery?.sent) {
+        setSuccessMessage(
+          `Notification saved & FCM push sent to ${selected.name}.`
+        );
+        setTimeout(() => setSuccessMessage(""), 5000);
+      } else {
+        const statusLabel = result.delivery?.status || "NOT_DELIVERED";
+        const detail =
+          result.delivery?.errorMessage ||
+          "Notification saved in-app; push notification could not be dispatched.";
+        setNotifyWarning(`Saved in-app (${statusLabel}): ${detail}`);
+        setTimeout(() => setNotifyWarning(""), 7000);
+      }
+    } catch (requestError) {
+      setNotifyError(apiMessage(requestError, "Failed to send customer notification."));
+    } finally {
+      setNotifySubmitting(false);
     }
   };
 
@@ -647,7 +758,7 @@ export default function Customers() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {selectedCustomerIds.length > 0 && (
+          {canManageVouchers && selectedCustomerIds.length > 0 && (
             <button
               type="button"
               onClick={() => void openBulkModal()}
@@ -693,6 +804,22 @@ export default function Customers() {
         </div>
       )}
 
+      {notifyWarning && (
+        <div className="flex items-center justify-between gap-2 rounded-input border border-accent-gold/30 bg-accent-gold/10 p-3 text-sm text-accent-gold">
+          <div className="flex items-center gap-2">
+            <Bell size={16} className="shrink-0" />
+            <span>{notifyWarning}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setNotifyWarning("")}
+            className="text-xs hover:opacity-80"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
       <div className="grid min-h-[650px] gap-5 xl:grid-cols-[440px_1fr]">
         {/* Left Column: Customer Directory */}
         <section className="premium-card overflow-hidden flex flex-col">
@@ -705,14 +832,17 @@ export default function Customers() {
                 </h2>
               </div>
               <span className="font-mono text-[11px] text-text-secondary">
-                {filtered.length} {filtered.length === 1 ? "member" : "members"}
+                {totalCustomers} {totalCustomers === 1 ? "member" : "members"}
               </span>
             </div>
 
             <SearchInput
               placeholder="Search members by name, phone, or email…"
               value={query}
-              onChangeValue={setQuery}
+              onChangeValue={(val) => {
+                setQuery(val);
+                setPage(0);
+              }}
               loading={searchLoading}
             />
 
@@ -721,7 +851,10 @@ export default function Customers() {
                 <button
                   type="button"
                   key={value}
-                  onClick={() => setFilter(value)}
+                  onClick={() => {
+                    setFilter(value);
+                    setPage(0);
+                  }}
                   className={`whitespace-nowrap rounded-badge px-2.5 py-1.5 text-[10px] font-semibold uppercase tracking-wide transition ${
                     filter === value
                       ? "bg-accent-gold text-background"
@@ -734,50 +867,54 @@ export default function Customers() {
             </div>
 
             {/* Multi-Selection Control Bar */}
-            <div className="flex items-center justify-between border-t border-border pt-2 text-xs">
-              <label className="flex items-center gap-2 cursor-pointer select-none font-medium text-text-primary">
-                <input
-                  type="checkbox"
-                  checked={allApprovedSelected}
-                  onChange={toggleSelectAll}
-                  disabled={approvedFiltered.length === 0}
-                  className="h-4 w-4 rounded border-border bg-surface text-accent-gold focus:ring-accent-gold/40 cursor-pointer disabled:opacity-40"
-                />
-                <span className="font-semibold uppercase tracking-wider text-[11px] text-text-primary">
-                  SELECT ALL
-                </span>
-              </label>
+            {canManageVouchers && (
+              <>
+                <div className="flex items-center justify-between border-t border-border pt-2 text-xs">
+                  <label className="flex items-center gap-2 cursor-pointer select-none font-medium text-text-primary">
+                    <input
+                      type="checkbox"
+                      checked={allApprovedSelected}
+                      onChange={toggleSelectAll}
+                      disabled={approvedFiltered.length === 0}
+                      className="h-4 w-4 rounded border-border bg-surface text-accent-gold focus:ring-accent-gold/40 cursor-pointer disabled:opacity-40"
+                    />
+                    <span className="font-semibold uppercase tracking-wider text-[11px] text-text-primary">
+                      SELECT ALL
+                    </span>
+                  </label>
 
-              <div className="flex items-center gap-2">
-                <span className="font-mono text-xs text-text-secondary">
-                  <strong className="text-accent-gold">{selectedCustomerIds.length}</strong> selected
-                </span>
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono text-xs text-text-secondary">
+                      <strong className="text-accent-gold">{selectedCustomerIds.length}</strong> selected
+                    </span>
+                    {selectedCustomerIds.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedCustomerIds([])}
+                        className="text-text-secondary hover:text-text-primary underline text-[11px]"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                </div>
+
                 {selectedCustomerIds.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setSelectedCustomerIds([])}
-                    className="text-text-secondary hover:text-text-primary underline text-[11px]"
-                  >
-                    Clear
-                  </button>
+                  <div className="flex items-center justify-between rounded-input border border-accent-gold/30 bg-accent-gold/10 p-2.5 text-xs">
+                    <span className="font-medium text-text-primary">
+                      <strong className="text-accent-gold font-mono">{selectedCustomerIds.length}</strong> {selectedCustomerIds.length === 1 ? "customer" : "customers"} selected
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void openBulkModal()}
+                      className="gold-button py-1 px-3 text-xs"
+                    >
+                      <Ticket size={13} />
+                      Issue Voucher
+                    </button>
+                  </div>
                 )}
-              </div>
-            </div>
-
-            {selectedCustomerIds.length > 0 && (
-              <div className="flex items-center justify-between rounded-input border border-accent-gold/30 bg-accent-gold/10 p-2.5 text-xs">
-                <span className="font-medium text-text-primary">
-                  <strong className="text-accent-gold font-mono">{selectedCustomerIds.length}</strong> {selectedCustomerIds.length === 1 ? "customer" : "customers"} selected
-                </span>
-                <button
-                  type="button"
-                  onClick={() => void openBulkModal()}
-                  className="gold-button py-1 px-3 text-xs"
-                >
-                  <Ticket size={13} />
-                  Issue Voucher
-                </button>
-              </div>
+              </>
             )}
           </div>
 
@@ -797,25 +934,27 @@ export default function Customers() {
                         : "hover:bg-surface-hover border border-transparent"
                     }`}
                   >
-                    <label
-                      className="cursor-pointer p-0.5 shrink-0 flex items-center justify-center"
-                      onClick={(e) => e.stopPropagation()}
-                      title={
-                        isApproved
-                          ? isChecked
-                            ? "Deselect customer"
-                            : "Select customer"
-                          : "Only approved customers can receive vouchers"
-                      }
-                    >
-                      <input
-                        type="checkbox"
-                        checked={isChecked}
-                        disabled={!isApproved}
-                        onChange={() => toggleSelectCustomer(customer.id)}
-                        className="h-4 w-4 rounded border-border bg-surface text-accent-gold focus:ring-accent-gold/40 cursor-pointer disabled:opacity-30"
-                      />
-                    </label>
+                    {canManageVouchers && (
+                      <label
+                        className="cursor-pointer p-0.5 shrink-0 flex items-center justify-center"
+                        onClick={(e) => e.stopPropagation()}
+                        title={
+                          isApproved
+                            ? isChecked
+                              ? "Deselect customer"
+                              : "Select customer"
+                            : "Only approved customers can receive vouchers"
+                        }
+                      >
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          disabled={!isApproved}
+                          onChange={() => toggleSelectCustomer(customer.id)}
+                          className="h-4 w-4 rounded border-border bg-surface text-accent-gold focus:ring-accent-gold/40 cursor-pointer disabled:opacity-30"
+                        />
+                      </label>
+                    )}
 
                     <button
                       type="button"
@@ -856,6 +995,37 @@ export default function Customers() {
               />
             )}
           </div>
+
+          {(page > 0 || hasMore) && (
+            <div className="flex items-center justify-between border-t border-border bg-background/40 px-4 py-2.5 text-xs">
+              <span className="font-mono text-[11px] text-text-secondary">
+                {totalCustomers > 0
+                  ? `${page * PAGE_SIZE + 1}–${Math.min((page + 1) * PAGE_SIZE, totalCustomers)} of ${totalCustomers}`
+                  : "0 results"}
+              </span>
+
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={page === 0 || searchLoading}
+                  onClick={() => setPage((p) => Math.max(0, p - 1))}
+                  className="ghost-button py-1 px-2 text-xs disabled:opacity-30"
+                >
+                  <ChevronLeft size={14} />
+                  Prev
+                </button>
+                <button
+                  type="button"
+                  disabled={!hasMore || searchLoading}
+                  onClick={() => setPage((p) => p + 1)}
+                  className="ghost-button py-1 px-2 text-xs disabled:opacity-30"
+                >
+                  Next
+                  <ChevronRight size={14} />
+                </button>
+              </div>
+            </div>
+          )}
         </section>
 
         {/* Right Column: Customer Profile Details */}
@@ -899,7 +1069,19 @@ export default function Customers() {
                   </div>
 
                   <div className="flex flex-wrap gap-2">
-                    {selected.status === "PENDING" && (
+                    {canManageCustomers && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={openNotifyModal}
+                        className="ghost-button"
+                      >
+                        <Bell size={15} />
+                        Send Notification
+                      </button>
+                    )}
+
+                    {canManageCustomers && selected.status === "PENDING" && (
                       <button
                         type="button"
                         disabled={busy}
@@ -913,24 +1095,28 @@ export default function Customers() {
 
                     {selected.status === "APPROVED" && (
                       <>
-                        <button
-                          type="button"
-                          onClick={() => void openSingleIssueModal()}
-                          className="gold-button"
-                        >
-                          <Ticket size={15} />
-                          Issue Voucher
-                        </button>
+                        {canManageVouchers && (
+                          <button
+                            type="button"
+                            onClick={() => void openSingleIssueModal()}
+                            className="gold-button"
+                          >
+                            <Ticket size={15} />
+                            Issue Voucher
+                          </button>
+                        )}
 
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => void suspendCustomer()}
-                          className="danger-button"
-                        >
-                          <Ban size={15} />
-                          Suspend
-                        </button>
+                        {canManageCustomers && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void suspendCustomer()}
+                            className="danger-button"
+                          >
+                            <Ban size={15} />
+                            Suspend
+                          </button>
+                        )}
                       </>
                     )}
                   </div>
@@ -953,7 +1139,7 @@ export default function Customers() {
                     </h3>
                   </div>
 
-                  {selected.status === "APPROVED" && (
+                  {canManageVouchers && selected.status === "APPROVED" && (
                     <button
                       type="button"
                       onClick={() => void openSingleIssueModal()}
@@ -989,8 +1175,10 @@ export default function Customers() {
                             <div className="flex items-start gap-2.5 min-w-0 flex-1">
                               {voucherImage ? (
                                 <img
-                                  src={voucherImage}
+                                  src={resolveImageUrl(voucherImage)}
                                   alt={voucherTitle}
+                                  loading="lazy"
+                                  decoding="async"
                                   className="h-10 w-10 shrink-0 rounded-lg object-cover border border-border"
                                 />
                               ) : (
@@ -1056,7 +1244,7 @@ export default function Customers() {
                     <p className="text-sm text-text-secondary">
                       No vouchers currently assigned to this member.
                     </p>
-                    {selected.status === "APPROVED" && (
+                    {canManageVouchers && selected.status === "APPROVED" && (
                       <button
                         type="button"
                         onClick={() => void openSingleIssueModal()}
@@ -1093,40 +1281,42 @@ export default function Customers() {
                           </p>
                         </div>
 
-                        <div className="flex gap-2">
-                          {device.status !== "ACTIVE" && (
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => setConfirm(device)}
-                              className="gold-button text-xs py-1 px-2.5"
-                            >
-                              Approve
-                            </button>
-                          )}
-
-                          {device.status === "ACTIVE" && (
-                            <>
+                        {canManageCustomers && (
+                          <div className="flex gap-2">
+                            {device.status !== "ACTIVE" && (
                               <button
                                 type="button"
                                 disabled={busy}
-                                onClick={() => setReplaceConfirm(device)}
+                                onClick={() => setConfirm(device)}
                                 className="gold-button text-xs py-1 px-2.5"
                               >
-                                Replace
+                                Approve
                               </button>
+                            )}
 
-                              <button
-                                type="button"
-                                disabled={busy}
-                                onClick={() => void revokeDevice(device.id)}
-                                className="danger-button text-xs py-1 px-2.5"
-                              >
-                                Revoke
-                              </button>
-                            </>
-                          )}
-                        </div>
+                            {device.status === "ACTIVE" && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => setReplaceConfirm(device)}
+                                  className="gold-button text-xs py-1 px-2.5"
+                                >
+                                  Replace
+                                </button>
+
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => void revokeDevice(device.id)}
+                                  className="danger-button text-xs py-1 px-2.5"
+                                >
+                                  Revoke
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        )}
                       </div>
                     ))}
 
@@ -1544,6 +1734,114 @@ export default function Customers() {
                 <>
                   <UserPlus size={16} />
                   Register Customer
+                </>
+              )}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Send Single-Customer Notification Modal */}
+      <Modal
+        open={notifyModalOpen}
+        onClose={() => {
+          if (!notifySubmitting) {
+            setNotifyModalOpen(false);
+            setNotifyError("");
+          }
+        }}
+        title="Send Notification"
+      >
+        <form onSubmit={(e) => void handleSendNotification(e)} className="space-y-4">
+          <ErrorBanner message={notifyError} />
+
+          {selected && (
+            <div className="rounded-input border border-border bg-background p-3 text-xs">
+              <p className="text-[10px] font-mono uppercase tracking-wider text-text-secondary">
+                Recipient Customer
+              </p>
+              <p className="mt-1 text-sm font-semibold text-text-primary">
+                {selected.name}
+              </p>
+              <p className="font-mono text-[11px] text-accent-gold mt-0.5">
+                ID #{selected.id} · {selected.phone}
+              </p>
+            </div>
+          )}
+
+          <FormField label="Notification Type">
+            <select
+              value={notifyForm.type}
+              disabled={notifySubmitting}
+              onChange={(e) =>
+                setNotifyForm((prev) => ({ ...prev, type: e.target.value }))
+              }
+              className="premium-input"
+            >
+              <option value="GENERAL">General</option>
+              <option value="VOUCHER">Voucher</option>
+              <option value="LOYALTY">Loyalty</option>
+              <option value="ACCOUNT">Account</option>
+            </select>
+          </FormField>
+
+          <FormField label="Title" required>
+            <input
+              type="text"
+              required
+              maxLength={200}
+              disabled={notifySubmitting}
+              placeholder="e.g. Welcome back to CROTO"
+              value={notifyForm.title}
+              onChange={(e) =>
+                setNotifyForm((prev) => ({ ...prev, title: e.target.value }))
+              }
+              className="premium-input"
+            />
+          </FormField>
+
+          <FormField label="Message" required>
+            <textarea
+              rows={4}
+              required
+              maxLength={1000}
+              disabled={notifySubmitting}
+              placeholder="Enter notification message for this customer…"
+              value={notifyForm.message}
+              onChange={(e) =>
+                setNotifyForm((prev) => ({ ...prev, message: e.target.value }))
+              }
+              className="premium-input min-h-24"
+            />
+          </FormField>
+
+          <div className="mt-5 flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              className="ghost-button"
+              disabled={notifySubmitting}
+              onClick={() => {
+                setNotifyModalOpen(false);
+                setNotifyError("");
+              }}
+            >
+              Cancel
+            </button>
+
+            <button
+              type="submit"
+              className="gold-button"
+              disabled={notifySubmitting || !notifyForm.title.trim() || !notifyForm.message.trim()}
+            >
+              {notifySubmitting ? (
+                <>
+                  <RefreshCw size={15} className="animate-spin" />
+                  Sending…
+                </>
+              ) : (
+                <>
+                  <Send size={15} />
+                  Send Notification
                 </>
               )}
             </button>

@@ -39,6 +39,15 @@ export default function Topbar({
           <Menu size={20} />
         </button>
 
+        <img
+          src="/brand/croto-mark.png"
+          alt="CROTO"
+          width={160}
+          height={160}
+          decoding="async"
+          className="h-8 w-8 rounded-lg object-contain lg:hidden"
+        />
+
         <button
           type="button"
           onClick={onCollapse}

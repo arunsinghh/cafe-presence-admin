@@ -197,16 +197,21 @@ export interface QrToken {
 }
 
 export interface CafeConfig {
-  id: number;
+  id?: number;
   cafeName: string;
+  address?: string | null;
+  contactNumber?: string | null;
+  email?: string | null;
+  openingTime?: string | null;
+  closingTime?: string | null;
   latitude: number;
   longitude: number;
   allowedRadiusMeters: number;
-  qrValiditySeconds: number;
-  qrRotationSeconds: number;
-  loyaltyPointsPerUnit: number;
+  qrValiditySeconds?: number;
+  qrRotationSeconds?: number;
+  loyaltyPointsPerUnit?: number;
   isPresenceEnabled: boolean;
-  createdAt: string;
+  createdAt?: string;
   updatedAt?: string;
 }
 
@@ -214,10 +219,54 @@ export interface VerifyQrResponse {
   valid: boolean;
   sessionId?: number;
   sessionToken?: string;
+  otpExpiresAt?: string | null;
+  otpDeliveryStatus?: "SENT" | "DISABLED" | "FAILED" | "PENDING" | "NOT_SENT" | string | null;
+  otpDeliveryChannel?: string | null;
+  maskedPhone?: string | null;
+  whatsappOtpEnabled?: boolean;
   customerVoucher?: CustomerVoucher;
   voucher?: Voucher;
-  customer?: Pick<Customer, "id" | "name" | "phone">;
+  customer?: Pick<Customer, "id" | "name" | "phone"> & { maskedPhone?: string | null; email?: string | null };
   message?: string;
+}
+
+export interface VoucherDetails extends Voucher {
+  customerVouchers?: CustomerVoucher[];
+}
+
+export interface SendNotificationInput {
+  title: string;
+  message: string;
+  type?: string;
+}
+
+export interface NotificationDeliveryResult {
+  sent: boolean;
+  status:
+    | "SENT"
+    | "DISABLED"
+    | "NO_ACTIVE_DEVICE"
+    | "MISSING_TOKEN"
+    | "INVALID_TOKEN"
+    | "FAILED"
+    | string;
+  messageId?: string | null;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+}
+
+export interface CustomerNotificationResponse {
+  notification: {
+    id: number;
+    customerId: number;
+    title: string;
+    message: string;
+    type?: string | null;
+    isRead: boolean;
+    readAt?: string | null;
+    createdAt: string;
+  };
+  delivery: NotificationDeliveryResult;
 }
 
 export interface RedeemVoucherResponse {

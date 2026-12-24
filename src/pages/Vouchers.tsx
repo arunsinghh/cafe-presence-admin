@@ -1,7 +1,10 @@
-import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { FormEvent, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Edit2,
+  Eye,
   Plus,
   RefreshCw,
   Send,
@@ -9,8 +12,17 @@ import {
   Users
 } from "lucide-react";
 
-import api, { apiMessage, unwrapData } from "../services/api";
-import type { Customer, Voucher, VoucherCategory, VoucherStatus, VoucherType } from "../types";
+import api, { apiMessage, unwrapData, voucherAPI } from "../services/api";
+import { useAuthStore } from "../store/auth.store";
+import { hasPermission } from "../lib/permissions";
+import type {
+  Customer,
+  Voucher,
+  VoucherCategory,
+  VoucherDetails,
+  VoucherStatus,
+  VoucherType
+} from "../types";
 
 import Drawer from "../components/Drawer";
 import Modal from "../components/Modal";
@@ -20,8 +32,11 @@ import FormField from "../components/FormField";
 import SearchInput from "../components/SearchInput";
 import ErrorBanner from "../components/ErrorBanner";
 import ImageUploadField from "../components/ImageUploadField";
-import CustomerInsights from "../components/CustomerInsights";
 import { formatDate, money, resolveImageUrl } from "../lib/format";
+
+const CustomerInsights = lazy(() => import("../components/CustomerInsights"));
+
+const VOUCHER_PAGE_SIZE = 25;
 
 interface VoucherForm {
   code: string;
@@ -67,18 +82,52 @@ const initialEditForm: EditVoucherForm = {
   status: "ACTIVE"
 };
 
+function formatCategoryLabel(category?: VoucherCategory | null): string {
+  if (category === "FOOD") return "Food";
+  if (category === "DRINK") return "Drink";
+  if (category === "OTHER") return "Other";
+  return "—";
+}
+
+function formatVoucherTypeValue(voucher: Voucher): string {
+  if (voucher.type === "PERCENTAGE") {
+    return `${voucher.value ?? 0}% OFF`;
+  }
+  if (voucher.type === "FIXED_AMOUNT" || voucher.type === "FLAT") {
+    return voucher.value != null ? `${money(voucher.value)} Flat` : "Flat";
+  }
+  return "Free Item";
+}
+
 export default function Vouchers() {
+  const me = useAuthStore((state) => state.employee);
+  const canViewVouchers = hasPermission(me, ["VOUCHER_VIEW", "VOUCHER_MANAGE"]);
+  const canCreateVouchers = hasPermission(me, ["VOUCHER_CREATE", "VOUCHER_MANAGE"]);
+  const canManageVouchers = hasPermission(me, ["VOUCHER_MANAGE"]);
+  const canViewInsights = hasPermission(me, ["DASHBOARD_VIEW", "CUSTOMER_VIEW", "VOUCHER_VIEW"]);
+
   const [activeTab, setActiveTab] = useState<"vouchers" | "insights">("vouchers");
   const [vouchers, setVouchers] = useState<Voucher[]>([]);
+  const [totalVouchers, setTotalVouchers] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [page, setPage] = useState(0);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [successMessage, setSuccessMessage] = useState("");
 
+  // Voucher Management list filters
+  const [searchQuery, setSearchQuery] = useState("");
+  const [categoryFilter, setCategoryFilter] = useState<"ALL" | VoucherCategory>("ALL");
+  const [statusFilter, setStatusFilter] = useState<"ALL" | VoucherStatus>("ALL");
+
+  // Drawers & Modals
   const [drawer, setDrawer] = useState(false);
   const [issue, setIssue] = useState<Voucher | null>(null);
   const [editingVoucher, setEditingVoucher] = useState<Voucher | null>(null);
+  const [viewingVoucher, setViewingVoucher] = useState<VoucherDetails | null>(null);
+  const [viewLoading, setViewLoading] = useState(false);
 
   // Multi-customer selection state
   const [selectedCustomerIds, setSelectedCustomerIds] = useState<number[]>([]);
@@ -95,11 +144,14 @@ export default function Vouchers() {
   const [editExistingImageUrl, setEditExistingImageUrl] = useState<string | null>(null);
   const [removeImageOnEdit, setRemoveImageOnEdit] = useState(false);
 
+  const listAbortRef = useRef<AbortController | null>(null);
+  const isInitialLoadRef = useRef(true);
+
   const fetchCustomersIfNeeded = useCallback(async () => {
-    if (customers.length > 0) return;
+    if (customers.length > 0 || !canManageVouchers) return;
     setCustomersLoading(true);
     try {
-      const customerResponse = await api.get("/customers?limit=100");
+      const customerResponse = await api.get("/customers?status=APPROVED&limit=100");
       const custRes = unwrapData<{ customers?: Customer[] } | Customer[]>(customerResponse);
       const customerList = Array.isArray(custRes) ? custRes : (custRes?.customers ?? []);
       setCustomers(customerList);
@@ -110,28 +162,110 @@ export default function Vouchers() {
     }
   }, [customers.length]);
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const load = useCallback(async (
+    targetPage = page,
+    targetCategory = categoryFilter,
+    targetStatus = statusFilter,
+    isSearching = Boolean(searchQuery.trim())
+  ) => {
+    if (listAbortRef.current) {
+      listAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    listAbortRef.current = controller;
+
+    if (!canViewVouchers) {
+      isInitialLoadRef.current = false;
+      setLoading(false);
+      return;
+    }
+
+    if (isInitialLoadRef.current) {
+      setLoading(true);
+    }
     setError("");
 
     try {
-      const voucherResponse = await api.get("/vouchers?limit=100");
-      const vouchRes = unwrapData<{ vouchers?: Voucher[] } | Voucher[]>(voucherResponse);
+      const params = new URLSearchParams();
+      const limit = isSearching ? 100 : VOUCHER_PAGE_SIZE;
+      params.set("limit", String(limit));
+      params.set("offset", String(isSearching ? 0 : targetPage * VOUCHER_PAGE_SIZE));
+      if (targetCategory !== "ALL") {
+        params.set("category", targetCategory);
+      }
+      if (targetStatus !== "ALL") {
+        params.set("status", targetStatus);
+      }
+
+      const voucherResponse = await api.get(`/vouchers?${params.toString()}`, {
+        signal: controller.signal
+      });
+      if (controller.signal.aborted) return;
+
+      const rawData = voucherResponse.data as { pagination?: { total?: number; hasMore?: boolean } };
+      const vouchRes = unwrapData<{ vouchers?: Voucher[]; pagination?: { total?: number; hasMore?: boolean } } | Voucher[]>(voucherResponse);
       const voucherList = Array.isArray(vouchRes) ? vouchRes : (vouchRes?.vouchers ?? []);
+      const paginationInfo = !Array.isArray(vouchRes) && vouchRes?.pagination ? vouchRes.pagination : rawData?.pagination;
+
       setVouchers(voucherList);
-    } catch (requestError) {
+      setTotalVouchers(paginationInfo?.total ?? voucherList.length);
+      setHasMore(Boolean(paginationInfo?.hasMore));
+    } catch (requestError: any) {
+      if (requestError?.name === "CanceledError" || requestError?.code === "ERR_CANCELED") {
+        return;
+      }
       setError(apiMessage(requestError));
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) {
+        isInitialLoadRef.current = false;
+        setLoading(false);
+      }
     }
-  }, []);
+  }, [page, categoryFilter, statusFilter, searchQuery, canViewVouchers]);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    void load(page, categoryFilter, statusFilter, Boolean(searchQuery.trim()));
+    return () => {
+      listAbortRef.current?.abort();
+    };
+  }, [page, categoryFilter, statusFilter]);
+
+  const filteredVouchers = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return vouchers.filter((v) => {
+      if (statusFilter !== "ALL" && v.status !== statusFilter) {
+        return false;
+      }
+      if (categoryFilter !== "ALL" && v.category !== categoryFilter) {
+        return false;
+      }
+      if (q) {
+        const text = `${v.code} ${v.name} ${v.description || ""}`.toLowerCase();
+        if (!text.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [vouchers, searchQuery, categoryFilter, statusFilter]);
+
+  const openViewDrawer = async (voucher: Voucher) => {
+    setViewingVoucher(voucher);
+    setViewLoading(true);
+    setError("");
+    try {
+      const details = await voucherAPI.getDetails(voucher.id);
+      if (details) {
+        setViewingVoucher(details);
+      }
+    } catch (requestError) {
+      setError(apiMessage(requestError, "Failed to load voucher details."));
+    } finally {
+      setViewLoading(false);
+    }
+  };
 
   const createVoucher = async (event: FormEvent) => {
     event.preventDefault();
+    if (!canCreateVouchers) return;
     setBusy(true);
     setError("");
 
@@ -148,7 +282,7 @@ export default function Vouchers() {
         imageUrl = upData?.imageUrl;
       }
 
-      await api.post("/vouchers/create", {
+      const createdRes = await api.post("/vouchers/create", {
         code: form.code.trim().toUpperCase(),
         name: form.name.trim(),
         description: form.description?.trim() || undefined,
@@ -160,12 +294,17 @@ export default function Vouchers() {
         imageUrl
       });
 
+      const createdVoucher = unwrapData<Voucher>(createdRes);
+      if (createdVoucher?.id) {
+        setVouchers((prev) => [createdVoucher, ...prev.filter((v) => v.id !== createdVoucher.id)]);
+        setTotalVouchers((prev) => prev + 1);
+      }
+
       setDrawer(false);
       setForm(initialForm);
       setCreateImageFile(null);
       setSuccessMessage("Voucher created successfully!");
       setTimeout(() => setSuccessMessage(""), 4000);
-      await load();
     } catch (requestError) {
       setError(apiMessage(requestError));
     } finally {
@@ -174,6 +313,7 @@ export default function Vouchers() {
   };
 
   const openEditDrawer = (voucher: Voucher) => {
+    if (!canManageVouchers) return;
     setEditingVoucher(voucher);
     setEditForm({
       name: voucher.name,
@@ -192,7 +332,7 @@ export default function Vouchers() {
 
   const updateVoucher = async (event: FormEvent) => {
     event.preventDefault();
-    if (!editingVoucher) return;
+    if (!editingVoucher || !canManageVouchers) return;
 
     setBusy(true);
     setError("");
@@ -212,7 +352,7 @@ export default function Vouchers() {
         imageUrl = null;
       }
 
-      await api.put(`/vouchers/${editingVoucher.id}`, {
+      const updatedRes = await api.put(`/vouchers/${editingVoucher.id}`, {
         name: editForm.name.trim(),
         description: editForm.description?.trim() || undefined,
         type: editForm.type,
@@ -224,10 +364,16 @@ export default function Vouchers() {
         imageUrl
       });
 
+      const updatedVoucher = unwrapData<Voucher>(updatedRes);
+      if (updatedVoucher?.id) {
+        setVouchers((prev) =>
+          prev.map((v) => (v.id === updatedVoucher.id ? { ...v, ...updatedVoucher } : v))
+        );
+      }
+
       setEditingVoucher(null);
       setSuccessMessage("Voucher updated successfully!");
       setTimeout(() => setSuccessMessage(""), 4000);
-      await load();
     } catch (requestError) {
       setError(apiMessage(requestError));
     } finally {
@@ -253,6 +399,7 @@ export default function Vouchers() {
   }, [approvedCustomers, customerQuery]);
 
   const openIssueModal = (voucher: Voucher) => {
+    if (!canManageVouchers) return;
     setIssue(voucher);
     setSelectedCustomerIds([]);
     setCustomerQuery("");
@@ -282,7 +429,7 @@ export default function Vouchers() {
   };
 
   const issueVoucher = async () => {
-    if (!issue || selectedCustomerIds.length === 0) return;
+    if (!issue || selectedCustomerIds.length === 0 || !canManageVouchers) return;
 
     setBusy(true);
     setError("");
@@ -314,9 +461,22 @@ export default function Vouchers() {
       );
       setTimeout(() => setSuccessMessage(""), 5000);
 
+      const targetVoucherId = issue.id;
+      setVouchers((prev) =>
+        prev.map((v) =>
+          v.id === targetVoucherId
+            ? {
+                ...v,
+                _count: {
+                  customerVouchers: (v._count?.customerVouchers ?? 0) + assigned
+                }
+              }
+            : v
+        )
+      );
+
       setIssue(null);
       setSelectedCustomerIds([]);
-      await load();
     } catch (requestError) {
       setError(apiMessage(requestError, "Failed to issue voucher"));
     } finally {
@@ -330,47 +490,52 @@ export default function Vouchers() {
 
   return (
     <div className="space-y-6">
+      {/* Header */}
       <div className="flex flex-col justify-between gap-4 md:flex-row md:items-end">
         <div>
           <p className="font-mono text-[10px] uppercase tracking-[0.3em] text-accent-gold">
             Rewards / Offers
           </p>
 
-          <h1 className="page-title">Voucher Management</h1>
+          <h1 className="page-title">Vouchers</h1>
 
           <p className="mt-2 muted">
-            Create controlled offers, attach photos, and issue them to approved Classic Members.
+            Manage club vouchers, track assignments and redemptions, and view customer insights.
           </p>
         </div>
 
         {activeTab === "vouchers" && (
           <div className="flex gap-2">
-            <button
-              type="button"
-              onClick={() => void load()}
-              className="ghost-button"
-            >
-              <RefreshCw size={16} />
-              Refresh
-            </button>
+            {canViewVouchers && (
+              <button
+                type="button"
+                onClick={() => void load()}
+                className="ghost-button"
+              >
+                <RefreshCw size={16} />
+                Refresh
+              </button>
+            )}
 
-            <button
-              type="button"
-              onClick={() => {
-                setForm(initialForm);
-                setCreateImageFile(null);
-                setDrawer(true);
-              }}
-              className="gold-button"
-            >
-              <Plus size={16} />
-              Create Voucher
-            </button>
+            {canCreateVouchers && (
+              <button
+                type="button"
+                onClick={() => {
+                  setForm(initialForm);
+                  setCreateImageFile(null);
+                  setDrawer(true);
+                }}
+                className="gold-button"
+              >
+                <Plus size={16} />
+                Create Voucher
+              </button>
+            )}
           </div>
         )}
       </div>
 
-      {/* Navigation Tabs: All Vouchers vs Customer Insights */}
+      {/* Primary Hierarchy Tabs */}
       <div className="flex border-b border-border gap-6">
         <button
           type="button"
@@ -382,21 +547,23 @@ export default function Vouchers() {
           }`}
         >
           <Ticket size={16} />
-          All Vouchers
+          Voucher Management
         </button>
 
-        <button
-          type="button"
-          onClick={() => setActiveTab("insights")}
-          className={`pb-3 text-sm font-semibold transition border-b-2 flex items-center gap-2 ${
-            activeTab === "insights"
-              ? "border-accent-gold text-accent-gold"
-              : "border-transparent text-text-secondary hover:text-text-primary"
-          }`}
-        >
-          <Users size={16} />
-          Customer Insights
-        </button>
+        {canViewInsights && (
+          <button
+            type="button"
+            onClick={() => setActiveTab("insights")}
+            className={`pb-3 text-sm font-semibold transition border-b-2 flex items-center gap-2 ${
+              activeTab === "insights"
+                ? "border-accent-gold text-accent-gold"
+                : "border-transparent text-text-secondary hover:text-text-primary"
+            }`}
+          >
+            <Users size={16} />
+            Customer Insights
+          </button>
+        )}
       </div>
 
       <ErrorBanner message={error} />
@@ -408,184 +575,379 @@ export default function Vouchers() {
         </div>
       )}
 
-      {activeTab === "insights" ? (
-        <CustomerInsights />
+      {activeTab === "insights" && canViewInsights ? (
+        <Suspense fallback={<Loading label="Loading customer insights..." />}>
+          <CustomerInsights />
+        </Suspense>
+      ) : !canViewVouchers ? (
+        <div className="premium-card p-8 text-center text-sm text-text-secondary">
+          Your account has permission to create vouchers, but does not have <span className="font-mono text-text-primary">VOUCHER_VIEW</span> access to list existing vouchers.
+        </div>
       ) : (
-        <>
-          {/* Vouchers Grid */}
-          <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-            {vouchers.map((voucher) => (
-              <div key={voucher.id} className="premium-card p-5 space-y-4 flex flex-col justify-between">
-                <div className="space-y-3">
-                  {voucher.imageUrl && (
-                    <div className="relative h-32 w-full overflow-hidden rounded-input border border-border bg-surface">
-                      <img
-                        src={resolveImageUrl(voucher.imageUrl)}
-                        alt={voucher.name}
-                        className="h-full w-full object-cover"
-                        loading="lazy"
-                      />
-                    </div>
-                  )}
+        <div className="space-y-4">
+          {/* Search & Practical Filters */}
+          <div className="premium-card p-4">
+            <div className="grid gap-3 md:grid-cols-[1fr_180px_180px]">
+              <SearchInput
+                placeholder="Search vouchers by name or code…"
+                value={searchQuery}
+                onChangeValue={(val) => {
+                  const hadSearch = Boolean(searchQuery.trim());
+                  const hasSearch = Boolean(val.trim());
+                  setSearchQuery(val);
+                  if (!hadSearch && hasSearch && totalVouchers > vouchers.length) {
+                    void load(0, categoryFilter, statusFilter, true);
+                  } else if (hadSearch && !hasSearch) {
+                    void load(0, categoryFilter, statusFilter, false);
+                  }
+                }}
+              />
 
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono text-xs font-semibold text-accent-gold">
-                          {voucher.code}
-                        </span>
-                        {voucher.category && (
-                          <span className="text-[9px] font-mono px-1.5 py-0.5 rounded border border-border bg-background text-text-secondary uppercase">
-                            {voucher.category}
-                          </span>
-                        )}
-                      </div>
+              <select
+                aria-label="Filter by category"
+                value={categoryFilter}
+                onChange={(e) => {
+                  setCategoryFilter(e.target.value as "ALL" | VoucherCategory);
+                  setPage(0);
+                }}
+                className="premium-input text-xs"
+              >
+                <option value="ALL">All Categories</option>
+                <option value="FOOD">Food</option>
+                <option value="DRINK">Drink</option>
+                <option value="OTHER">Other</option>
+              </select>
 
-                      <h3 className="font-display text-lg font-semibold mt-0.5">
-                        {voucher.name}
-                      </h3>
-                    </div>
+              <select
+                aria-label="Filter by status"
+                value={statusFilter}
+                onChange={(e) => {
+                  setStatusFilter(e.target.value as "ALL" | VoucherStatus);
+                  setPage(0);
+                }}
+                className="premium-input text-xs"
+              >
+                <option value="ALL">All Statuses</option>
+                <option value="ACTIVE">Active</option>
+                <option value="EXPIRED">Expired</option>
+                <option value="REVOKED">Revoked</option>
+                <option value="REDEEMED">Redeemed</option>
+              </select>
+            </div>
+          </div>
 
-                    <StatusBadge value={voucher.status} />
-                  </div>
-
-              <p className="text-xs text-text-secondary min-h-8">
-                {voucher.description || "No description provided."}
+          {/* Clean Unified Voucher List Table */}
+          <div className="premium-card overflow-hidden">
+            <div className="flex items-center justify-between border-b border-border px-5 py-3.5">
+              <p className="text-xs text-text-secondary">
+                Showing <span className="font-mono text-text-primary">{filteredVouchers.length}</span> of{" "}
+                <span className="font-mono text-text-primary">{searchQuery.trim() ? filteredVouchers.length : totalVouchers}</span> vouchers
               </p>
 
-              <div className="grid grid-cols-3 gap-2">
-                <Metric
-                  label="Type"
-                  value={
-                    voucher.type === "PERCENTAGE"
-                      ? "Percent"
-                      : voucher.type === "FIXED_AMOUNT"
-                      ? "Flat"
-                      : "Free"
-                  }
+              {(searchQuery || categoryFilter !== "ALL" || statusFilter !== "ALL") && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery("");
+                    setCategoryFilter("ALL");
+                    setStatusFilter("ALL");
+                    setPage(0);
+                  }}
+                  className="text-xs text-accent-gold hover:underline"
+                >
+                  Clear filters
+                </button>
+              )}
+            </div>
+
+            {filteredVouchers.length === 0 ? (
+              <div className="p-12 text-center text-sm text-text-secondary">
+                {vouchers.length === 0
+                  ? 'No vouchers created yet. Click "Create Voucher" above to add one.'
+                  : "No vouchers match your current search or filters."}
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-border bg-background/60 font-mono text-[10px] uppercase tracking-wider text-text-secondary">
+                    <tr>
+                      <th className="px-4 py-3.5">Voucher</th>
+                      <th className="px-4 py-3.5">Category</th>
+                      <th className="px-4 py-3.5">Type & Value</th>
+                      <th className="px-4 py-3.5">Status</th>
+                      <th className="px-4 py-3.5 text-center">Assigned</th>
+                      <th className="px-4 py-3.5 text-center">Redeemed</th>
+                      <th className="px-4 py-3.5">Expiry</th>
+                      <th className="px-4 py-3.5 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border">
+                    {filteredVouchers.map((voucher) => (
+                      <tr key={voucher.id} className="hover:bg-surface-hover transition">
+                        <td className="px-4 py-3.5">
+                          <div className="flex items-center gap-3">
+                            {voucher.imageUrl ? (
+                              <img
+                                src={resolveImageUrl(voucher.imageUrl)}
+                                alt={voucher.name}
+                                loading="lazy"
+                                decoding="async"
+                                className="h-9 w-9 rounded-lg object-cover border border-border shrink-0"
+                              />
+                            ) : (
+                              <div className="h-9 w-9 rounded-lg bg-background border border-border flex items-center justify-center shrink-0">
+                                <Ticket size={15} className="text-accent-gold/70" />
+                              </div>
+                            )}
+                            <div className="min-w-0">
+                              <p className="font-semibold text-sm text-text-primary truncate max-w-[220px]">
+                                {voucher.name}
+                              </p>
+                              <p className="font-mono text-[11px] text-accent-gold">
+                                {voucher.code}
+                              </p>
+                            </div>
+                          </div>
+                        </td>
+
+                        <td className="px-4 py-3.5 font-mono text-text-secondary">
+                          {formatCategoryLabel(voucher.category)}
+                        </td>
+
+                        <td className="px-4 py-3.5 font-mono text-text-primary">
+                          {formatVoucherTypeValue(voucher)}
+                        </td>
+
+                        <td className="px-4 py-3.5">
+                          <StatusBadge value={voucher.status} />
+                        </td>
+
+                        <td className="px-4 py-3.5 text-center font-mono text-text-primary">
+                          {voucher._count?.customerVouchers ?? 0}
+                        </td>
+
+                        <td className="px-4 py-3.5 text-center font-mono text-text-primary">
+                          {voucher.redeemedCount ?? 0}
+                          {voucher.maxRedemptions ? ` / ${voucher.maxRedemptions}` : ""}
+                        </td>
+
+                        <td className="px-4 py-3.5 font-mono text-text-secondary whitespace-nowrap">
+                          {voucher.expiresAt ? formatDate(voucher.expiresAt) : "No expiry"}
+                        </td>
+
+                        <td className="px-4 py-3.5">
+                          <div className="flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => void openViewDrawer(voucher)}
+                              className="ghost-button py-1.5 px-2.5 text-xs"
+                              title="View voucher details and assignments"
+                            >
+                              <Eye size={13} />
+                              View
+                            </button>
+
+                            {canManageVouchers && (
+                              <button
+                                type="button"
+                                onClick={() => openEditDrawer(voucher)}
+                                className="ghost-button py-1.5 px-2.5 text-xs"
+                                title="Edit voucher"
+                              >
+                                <Edit2 size={13} />
+                                Edit
+                              </button>
+                            )}
+
+                            {canManageVouchers && voucher.status === "ACTIVE" && (
+                              <button
+                                type="button"
+                                onClick={() => openIssueModal(voucher)}
+                                className="gold-button py-1.5 px-2.5 text-xs"
+                                title="Assign voucher to members"
+                              >
+                                <Send size={13} />
+                                Assign
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {!searchQuery.trim() && (page > 0 || hasMore) && (
+              <div className="flex items-center justify-between border-t border-border bg-background/40 px-5 py-3 text-xs">
+                <span className="font-mono text-text-secondary">
+                  {totalVouchers > 0
+                    ? `${page * VOUCHER_PAGE_SIZE + 1}–${Math.min((page + 1) * VOUCHER_PAGE_SIZE, totalVouchers)} of ${totalVouchers}`
+                    : "0 vouchers"}
+                </span>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={page === 0}
+                    onClick={() => setPage((p) => Math.max(0, p - 1))}
+                    className="ghost-button py-1 px-2.5 text-xs disabled:opacity-30"
+                  >
+                    <ChevronLeft size={14} />
+                    Previous
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!hasMore}
+                    onClick={() => setPage((p) => p + 1)}
+                    className="ghost-button py-1 px-2.5 text-xs disabled:opacity-30"
+                  >
+                    Next
+                    <ChevronRight size={14} />
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* View Voucher Details & Assignments Drawer */}
+      <Drawer
+        open={!!viewingVoucher}
+        onClose={() => setViewingVoucher(null)}
+        title={`Voucher Details: ${viewingVoucher?.code || ""}`}
+      >
+        {viewingVoucher && (
+          <div className="space-y-5">
+            {viewingVoucher.imageUrl && (
+              <div className="h-44 w-full overflow-hidden rounded-input border border-border bg-background">
+                <img
+                  src={resolveImageUrl(viewingVoucher.imageUrl)}
+                  alt={viewingVoucher.name}
+                  className="h-full w-full object-cover"
                 />
-                <Metric
-                  label="Value"
-                  value={
-                    voucher.type === "PERCENTAGE"
-                      ? `${voucher.value ?? 0}%`
-                      : voucher.value != null
-                      ? money(voucher.value)
-                      : "Perk"
-                  }
-                />
-                <Metric
-                  label="Redeemed"
-                  value={`${voucher.redeemedCount ?? 0}${
-                    voucher.maxRedemptions ? `/${voucher.maxRedemptions}` : ""
-                  }`}
-                />
+              </div>
+            )}
+
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <span className="font-mono text-xs font-semibold text-accent-gold">
+                  {viewingVoucher.code}
+                </span>
+                <h3 className="font-display text-xl font-semibold text-text-primary mt-0.5">
+                  {viewingVoucher.name}
+                </h3>
+                <p className="mt-1 text-xs text-text-secondary">
+                  {viewingVoucher.description || "No description provided."}
+                </p>
+              </div>
+              <StatusBadge value={viewingVoucher.status} />
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <div className="rounded-input border border-border bg-background p-3">
+                <p className="text-[10px] uppercase text-text-secondary">Category</p>
+                <p className="mt-1 font-mono font-medium">
+                  {formatCategoryLabel(viewingVoucher.category)}
+                </p>
+              </div>
+              <div className="rounded-input border border-border bg-background p-3">
+                <p className="text-[10px] uppercase text-text-secondary">Reward</p>
+                <p className="mt-1 font-mono font-medium text-accent-gold">
+                  {formatVoucherTypeValue(viewingVoucher)}
+                </p>
+              </div>
+              <div className="rounded-input border border-border bg-background p-3">
+                <p className="text-[10px] uppercase text-text-secondary">Redemptions</p>
+                <p className="mt-1 font-mono font-medium">
+                  {viewingVoucher.redeemedCount ?? 0}
+                  {viewingVoucher.maxRedemptions ? ` / ${viewingVoucher.maxRedemptions}` : " (Unlimited)"}
+                </p>
+              </div>
+              <div className="rounded-input border border-border bg-background p-3">
+                <p className="text-[10px] uppercase text-text-secondary">Expiry</p>
+                <p className="mt-1 font-mono">
+                  {viewingVoucher.expiresAt ? formatDate(viewingVoucher.expiresAt) : "No expiry"}
+                </p>
               </div>
             </div>
 
-            <div className="flex items-center justify-between border-t border-border pt-3 text-xs">
-              <span className="text-text-secondary font-mono text-[11px]">
-                {voucher.expiresAt ? `Exp: ${formatDate(voucher.expiresAt)}` : "No expiry"}
-              </span>
-
-              <div className="flex items-center gap-2">
+            {canManageVouchers && (
+              <div className="flex gap-2 border-y border-border py-3">
                 <button
                   type="button"
-                  onClick={() => openEditDrawer(voucher)}
-                  className="ghost-button text-xs py-1 px-2.5"
+                  onClick={() => {
+                    const target = viewingVoucher;
+                    setViewingVoucher(null);
+                    openEditDrawer(target);
+                  }}
+                  className="ghost-button text-xs py-2 px-3"
                 >
-                  <Edit2 size={13} />
-                  Edit
+                  <Edit2 size={14} />
+                  Edit Voucher
                 </button>
 
-                {voucher.status === "ACTIVE" && (
+                {viewingVoucher.status === "ACTIVE" && (
                   <button
                     type="button"
-                    onClick={() => openIssueModal(voucher)}
-                    className="gold-button text-xs py-1 px-3"
+                    onClick={() => {
+                      const target = viewingVoucher;
+                      setViewingVoucher(null);
+                      openIssueModal(target);
+                    }}
+                    className="gold-button text-xs py-2 px-3"
                   >
-                    <Send size={13} />
-                    Issue
+                    <Send size={14} />
+                    Assign to Customers
                   </button>
                 )}
               </div>
+            )}
+
+            <div className="space-y-3">
+              <h4 className="font-display text-base font-semibold text-text-primary">
+                Assigned Customers ({viewingVoucher.customerVouchers?.length ?? viewingVoucher._count?.customerVouchers ?? 0})
+              </h4>
+
+              {viewLoading ? (
+                <div className="py-6 text-center text-xs text-text-secondary">
+                  Loading assignments…
+                </div>
+              ) : viewingVoucher.customerVouchers && viewingVoucher.customerVouchers.length > 0 ? (
+                <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+                  {viewingVoucher.customerVouchers.map((cv) => (
+                    <div
+                      key={cv.id}
+                      className="flex items-center justify-between rounded-input border border-border bg-background p-3 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-semibold text-text-primary truncate">
+                          {cv.customer?.name || `Customer #${cv.customerId}`}
+                        </p>
+                        <p className="font-mono text-[11px] text-text-secondary">
+                          {cv.customer?.phone || "—"} · Issued {formatDate(cv.issuedAt)}
+                        </p>
+                        {cv.redeemedAt && (
+                          <p className="font-mono text-[11px] text-accent-blue mt-0.5">
+                            Redeemed {formatDate(cv.redeemedAt)}
+                          </p>
+                        )}
+                      </div>
+                      <StatusBadge value={cv.status} />
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="rounded-input border border-border bg-background p-5 text-center text-xs text-text-secondary">
+                  This voucher has not been assigned to any customers yet.
+                </div>
+              )}
             </div>
           </div>
-        ))}
-
-        {vouchers.length === 0 && (
-          <div className="col-span-full premium-card p-12 text-center text-sm text-text-secondary">
-            No vouchers created yet. Click "Create Voucher" above to add one.
-          </div>
         )}
-      </div>
-
-      {/* Activity Table */}
-      <div className="premium-card p-5">
-        <h2 className="font-display text-lg font-semibold mb-3">Voucher Activity Summary</h2>
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-sm">
-            <thead className="border-b border-border bg-background text-[10px] uppercase tracking-wider text-text-secondary">
-              <tr>
-                <th className="px-3 py-3">Code</th>
-                <th className="px-3 py-3">Name</th>
-                <th className="px-3 py-3">Type</th>
-                <th className="px-3 py-3">Discount</th>
-                <th className="px-3 py-3">Redeemed</th>
-                <th className="px-3 py-3">Status</th>
-                <th className="px-3 py-3">Action</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-border">
-              {vouchers.map((v) => (
-                <tr key={v.id} className="hover:bg-surface-hover transition text-xs">
-                  <td className="px-3 py-3 font-mono font-medium text-accent-gold">{v.code}</td>
-                  <td className="px-3 py-3 font-medium">
-                    <div className="flex items-center gap-2">
-                      {v.imageUrl ? (
-                        <img
-                          src={resolveImageUrl(v.imageUrl)}
-                          alt=""
-                          className="h-7 w-7 rounded object-cover border border-border shrink-0"
-                        />
-                      ) : (
-                        <div className="h-7 w-7 rounded bg-surface border border-border flex items-center justify-center text-text-secondary shrink-0">
-                          <Ticket size={13} className="text-accent-gold/60" />
-                        </div>
-                      )}
-                      <span>{v.name}</span>
-                    </div>
-                  </td>
-                  <td className="px-3 py-3">{v.type}</td>
-                  <td className="px-3 py-3 font-mono">
-                    {v.type === "PERCENTAGE"
-                      ? `${v.value ?? 0}%`
-                      : v.value != null
-                      ? money(v.value)
-                      : "Free Item"}
-                  </td>
-                  <td className="px-3 py-3 font-mono">{v.redeemedCount ?? 0}</td>
-                  <td className="px-3 py-3">
-                    <StatusBadge value={v.status} />
-                  </td>
-                  <td className="px-3 py-3">
-                    <button
-                      type="button"
-                      onClick={() => openEditDrawer(v)}
-                      className="ghost-button py-1 px-2 text-xs"
-                    >
-                      <Edit2 size={12} />
-                      Edit
-                    </button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </>
-  )}
+      </Drawer>
 
       {/* Create Voucher Drawer */}
       <Drawer
@@ -1057,15 +1419,6 @@ export default function Vouchers() {
           </div>
         </div>
       </Modal>
-    </div>
-  );
-}
-
-function Metric({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="rounded-input bg-background p-2.5">
-      <p className="text-[10px] uppercase text-text-secondary">{label}</p>
-      <p className="mt-1 font-mono text-xs">{value}</p>
     </div>
   );
 }
